@@ -1,0 +1,17 @@
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.so
+*.cubin
+*.ptx
+*.sass
+*.log
+zplane_bf16_gemv
+zplane_fp32_adamw
+test_bitexact
+.pytest_cache/
+.DS_Store

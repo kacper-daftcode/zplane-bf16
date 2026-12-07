@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zplane-bf16"
+version = "0.1.0"
+description = "Lossless, zero-VRAM-overhead hardware memory compression for BF16 GEMV, KV-cache (Zero-Plane 12+4), and FP32 FusedAdamW (Zero-Plane 24+8) on NVIDIA Blackwell GPUs"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "kacper-daftcode", email = "kacper@daftcode"}
+]
+keywords = ["cuda", "blackwell", "sm120", "b300", "bf16", "adamw", "memory-compression", "vmm"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://blackwellsmatter.com"
+Repository = "https://github.com/kacper-daftcode/zplane-bf16"
