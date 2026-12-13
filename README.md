@@ -73,7 +73,7 @@ Blackwell L2-ROP Hardware Compression Tiers (CU_MEM_ALLOCATION_COMP_GENERIC = 1)
 
 ## Verified Blackwell `COMP_GENERIC=1` Silicon Laws (SM120 `GB202` vs. B300 `GB300`)
 
-Bare-metal characterization across **Notes `#010`, `#012`, `#014`, `#016`, `#019`, `#021`, and `#022`** exposes sharp microarchitectural divergences between workstation `GB202` (`SM120`) and datacenter `GB300` (`B300`):
+Bare-metal characterization across **Notes `#010`, `#012`, `#014`, `#016`, `#019`, `#021`, `#022`, `#026`, and `#027`** exposes sharp microarchitectural divergences between workstation `GB202` (`SM120`) and datacenter `GB300` (`B300`):
 
 | Hardware Behavior (`CU_MEM_ALLOCATION_COMP_GENERIC = 1`) | SM120 (`GB202`, GDDR7) | B300 (`GB300`, HBM3e) | Engineering Rule |
 |---|---|---|---|
@@ -83,6 +83,8 @@ Bare-metal characterization across **Notes `#010`, `#012`, `#014`, `#016`, `#019
 | **On-Device `CE D2D` (`c → c`, `512 MiB` byte-verified)** (`#016`) | **`2.51–2.55×` (`4.60–4.68 TB/s`)** into unwritten/fresh or PRNG-dirty dst *(beware SM pre-zero dst hysteresis inflating to `3.85×`!)* | **`1.80×` (`11,651 GB/s`)** regardless of destination history | True hardware `CE D2D` compression on both GPUs; note `CE D2D`/`Memset` evict `100%` of hot L2 (`CE H2D/D2H` evict `0%`). |
 | **Texture `TLD.LZ` (`tex1Dfetch<float4>`) & `UTMAPF`** (`#019`, `#022`) | **`TLD.LZ` `3.80–3.85×`** (`7,390–7,498 GB/s`); **`UTMAPF` `3.99×`** | **`TLD.LZ` `2.42× / 1.64×`** (`15,466 / 10,507 GB/s`); **`UTMAPF` `2.38×`** | Both `cudaCreateTextureObject` (`TLD.LZ`) and `cp.async.bulk.prefetch.tensor` (`UTMAPF`) preserve `100%` of `COMP_GENERIC=1` comptags. |
 | **PCIe P2P (`cuMemSetAccess` peer GPU)** (`#010`) | **`cuMemSetAccess` returns `0` → `CUDA 700` hard-fault** on first remote peer read | Single-GPU local recommended for VMM `COMP_GENERIC=1` | **Fail-closed P2P guardrail** enforced in `csrc/zplane_vmm.cuh` — keep `COMP_GENERIC=1` strictly local to its owner GPU. |
+| **Co-Scheduled Greedy-Drain Pile-Up (`occ > 1` vs `1 CTA/SM`)** (`#026`) | **`4.69–4.72×` slowdown** when `occ > 1` sub-chip decode queues behind saturating prefill (`1.01–1.02×` at `1 CTA/SM` or GreenCtx) | **`4.84–4.88×` slowdown** (`1.00–1.05×` at `1 CTA/SM` or GreenCtx; `N ≤ 8` breadth-first lands 100% Die-1) | Opt in to **`ZPLANE_GEMV_PERSISTENT_1CTA=1`** (`__launch_bounds__(256, 1)` + dynamic SMEM floor enforcing `active_blocks == 1` in `csrc/zplane_bf16_gemv.cu`) for co-scheduled decode QoS; default `occ=4` path remains bit-exact and zero-regression for dedicated decode. |
+| **Dual B300 NV-HBI Write Tax vs Peer-L2 Shadow Cache & `UDP` Addressing** (`#027`) | Single-die L2 (`0` NV-HBI); hoisting uniform base/stride addressing to **`UDP` (`UIMAD`/`UIADD3`)** reclaims TDP headroom (`+4.82%–8.00%` wall-clock under `400 W` cap) | **`76+72` dual-die asymmetric NV-HBI (`ATOMG.ADD` `+407.4 cyc`):** clean RO weights `≤ 32 MiB/die` replicate free into **peer-L2 shadow cache (`21.96 TB/s`, `+0.48 pJ/B` dyn)**; cross-die `STG.E.128` writes drop BW **`1.72×` (`8.065 → 4.682 TB/s`)**, surge **`+99.01 W`**, and cost **`+39.78 pJ/B` dyn (`2.54×`) / `+63.98 pJ/B` tot (`2.08×`)**; `UDP` offload wins `+3.96%` @ `0%` Δcyc | RO GEMV weights (`≤ 32 MiB/die`) need zero die-pinning; for write-heavy B300 `FusedAdamW` / streaming `STG`, enable opt-in `ATOMG.ADD`-calibrated die-local partitioning (`DieWritePartition` / **`ZPLANE_B300_DIE_LOCAL_WRITES=1`** in `csrc/zplane_vmm.cuh` & `csrc/zplane_fp32_adamw.cu`; never probe via `LDG.E.CG` or run `ATOMG` on `COMP_GENERIC=1`). All GEMV & AdamW kernels hoist uniform addressing onto `UDP` (`0` spills). |
 
 - **Extension to 8-bit FP8 — SM120 `Zero-Plane E5M2 (6+2)` (Note `#010`):** Splitting `E5M2` FP8 into `16 B`-aligned `lo6` (`48 B / 64 elems`, uncompressed) + `hi2` (`16 B / 64 elems` in `COMP_GENERIC=1`, auto-calibrated `bias, mode`) reaches **`2,222 GB/s` (`1.169×` vs RAW `1,900 GB/s`, `1.203×` vs NOCMP, `0 / 524,288` bit diffs, `-2.8%` unpack ALU tax)** on SM120 `256 MiB` cold-L2 LLM weights & KV-cache distributions.
 
@@ -140,8 +142,14 @@ Both `RAW` and `ZP` kernels use identical hoisted `ld.global.ca.L2::256B.v4` loa
 # Build all binaries (override SM_ARCH=sm_103a for B300 or sm_100a for B200)
 make SM_ARCH=sm_120 all
 
-# Run exhaustive bit-exactness test suite (15.7M BF16 + 16M FP32 + GEMV + KV + AdamW)
+# Run exhaustive bit-exactness test suite (8/8: 15.7M BF16 + 16M FP32 + GEMV + KV + AdamW + P2P guard + RD7 1-CTA/SM & B300 die-local)
 make test
+
+# Opt-in RD7 runtime controls:
+#   ZPLANE_GEMV_PERSISTENT_1CTA=1   -> persistent 1 CTA/SM GEMV path (#026 co-scheduled decode QoS)
+#   ZPLANE_B300_DIE_LOCAL_WRITES=1  -> ATOMG.ADD-calibrated B300 76+72 die-local STG path (#027)
+ZPLANE_GEMV_PERSISTENT_1CTA=1 ./build/zplane_bf16_gemv --verify-only
+ZPLANE_B300_DIE_LOCAL_WRITES=1 ./build/zplane_fp32_adamw --verify-only
 
 # Run compute-sanitizer memcheck across all binaries
 make memcheck
@@ -160,11 +168,11 @@ python3 bench/bench_sm120.py --arch sm_120 --weights /path/to/lm_head.bf16 --M 6
 ```text
 zplane-bf16/
 ├── csrc/
-│   ├── zplane_vmm.cuh          # CUDA Driver API COMP_GENERIC=1 VMM allocator + fail-closed grant & P2P CUDA 700 guard + GPU-SM writer
-│   ├── zplane_bf16_gemv.cu     # Zero-Plane 12+4 auto-bias calibrator, BF16 GEMV (B=1..8), dynamic GPU KV-cache
-│   └── zplane_fp32_adamw.cu    # Zero-Plane 24+8 (v) & 28+4 (p, m) bit-exact FP32 FusedAdamW optimizer
+│   ├── zplane_vmm.cuh          # COMP_GENERIC=1 VMM allocator + fail-closed P2P CUDA 700 guard + B300 ATOMG die-local helper + GPU-SM writer
+│   ├── zplane_bf16_gemv.cu     # Zero-Plane 12+4 calibrator, BF16 GEMV (B=1..8, occ=4 & persistent 1 CTA/SM), dynamic GPU KV-cache
+│   └── zplane_fp32_adamw.cu    # Zero-Plane 24+8 (v) & 28+4 (p, m) FP32 FusedAdamW (UDP hoist + opt-in B300 die-local write path)
 ├── tests/
-│   └── test_bitexact.cu        # Exhaustive 31.7M+ bijection, end-to-end bit-exactness & P2P CUDA 700 guard test suite
+│   └── test_bitexact.cu        # Exhaustive 8/8 bijection, end-to-end bit-exactness, P2P guard & RD7 (#026/#027) test suite
 ├── bench/
 │   └── bench_sm120.py          # Python CLI benchmark wrapper with Markdown/JSON reporting
 ├── Makefile

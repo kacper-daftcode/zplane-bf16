@@ -26,6 +26,14 @@
 // silently drops .ENL2 on .v4/.v2 with L1::evict_first (emitting LDG.E.EF.{128,64}, which
 // confines L2 fills to a 1/16-way .EF partition and defeats L2 retention / read-modify-write reuse).
 //
+// RD7 #027 Dual B300 NV-HBI & UDP Addressing Notes:
+//   - All streaming/optimizer kernels hoist CTA-uniform base pointers & strides onto UDP
+//     (UIMAD/UIADD3/UR) while keeping vector lane offsets minimal (<= 255).
+//   - On B300 (sm_103a, 76+72 dual-die), cross-die STG writes pay +39.78 pJ/B dyn (+99.01 W,
+//     1.72x BW drop). Opt into fused_adamw_zplane_{v,pmv}_die_local_kernel (or set
+//     ZPLANE_B300_DIE_LOCAL_WRITES=1) with ATOMG.ADD-calibrated DieWritePartition from
+//     zplane_vmm.cuh to keep dirty STG writes home-die local.
+//
 // License: MIT (see LICENSE)
 
 #include "zplane_vmm.cuh"
@@ -196,21 +204,29 @@ __global__ void pack_fp32_24_8_kernel(const uint32_t* __restrict__ src,
                                       uint32_t* __restrict__ hi8,
                                       size_t n_groups16,
                                       uint32_t bias_sh, uint32_t mode32) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t g = tid; g < n_groups16; g += st) {
+    const size_t st   = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint32_t tx = threadIdx.x;
+    const size_t tx16 = static_cast<size_t>(tx) << 4;
+    const size_t tx8  = static_cast<size_t>(tx) << 3;
+    const size_t tx4  = static_cast<size_t>(tx) << 2;
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < n_groups16; base += st) {
+        if (base + tx >= n_groups16) break;
+        const uint32_t* sb = src  + (base << 4); // CTA-uniform -> UDP
+        uint32_t*       lb = lo16 + (base << 3);
+        uint32_t*       mb = mid8 + (base << 2);
+        uint32_t*       hb = hi8  + (base << 2);
         uint32_t l[8], m[4], h[4];
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            uint4 v = reinterpret_cast<const uint4*>(src + g * 16)[q];
+            uint4 v = reinterpret_cast<const uint4*>(sb + tx16)[q];
             uint32_t u[4] = {v.x, v.y, v.z, v.w};
             pack4_fp32_24_8(u, bias_sh, mode32, l[q * 2], l[q * 2 + 1], m[q], h[q]);
         }
-        uint4* lp = reinterpret_cast<uint4*>(lo16 + g * 8);
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(lp),     "r"(l[0]), "r"(l[1]), "r"(l[2]), "r"(l[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(lp + 1), "r"(l[4]), "r"(l[5]), "r"(l[6]), "r"(l[7]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(mid8 + g * 4), "r"(m[0]), "r"(m[1]), "r"(m[2]), "r"(m[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(hi8 + g * 4),  "r"(h[0]), "r"(h[1]), "r"(h[2]), "r"(h[3]));
+        uint4* lp = reinterpret_cast<uint4*>(lb + tx8);
+        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(lp),      "r"(l[0]), "r"(l[1]), "r"(l[2]), "r"(l[3]));
+        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(lp + 1),  "r"(l[4]), "r"(l[5]), "r"(l[6]), "r"(l[7]));
+        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(mb + tx4), "r"(m[0]), "r"(m[1]), "r"(m[2]), "r"(m[3]));
+        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(hb + tx4), "r"(h[0]), "r"(h[1]), "r"(h[2]), "r"(h[3]));
     }
 }
 
@@ -221,23 +237,33 @@ __global__ void pack_fp32_28_4_kernel(const uint32_t* __restrict__ src,
                                       uint32_t* __restrict__ hi4,
                                       size_t n_groups16,
                                       uint32_t bias_sh, uint32_t mode32) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t g = tid; g < n_groups16; g += st) {
+    const size_t st   = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint32_t tx = threadIdx.x;
+    const size_t tx16 = static_cast<size_t>(tx) << 4;
+    const size_t tx8  = static_cast<size_t>(tx) << 3;
+    const size_t tx4  = static_cast<size_t>(tx) << 2;
+    const size_t tx2  = static_cast<size_t>(tx) << 1;
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < n_groups16; base += st) {
+        if (base + tx >= n_groups16) break;
+        const uint32_t* sb  = src   + (base << 4); // CTA-uniform -> UDP
+        uint32_t*       lb  = lo16  + (base << 3);
+        uint32_t*       mb  = mid8  + (base << 2);
+        uint32_t*       smb = smid4 + (base << 1);
+        uint32_t*       hb  = hi4   + (base << 1);
         uint32_t l[8], m[4], sm[2], h[2];
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            uint4 v0 = reinterpret_cast<const uint4*>(src + g * 16)[half * 2 + 0];
-            uint4 v1 = reinterpret_cast<const uint4*>(src + g * 16)[half * 2 + 1];
+            uint4 v0 = reinterpret_cast<const uint4*>(sb + tx16)[half * 2 + 0];
+            uint4 v1 = reinterpret_cast<const uint4*>(sb + tx16)[half * 2 + 1];
             uint32_t u[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
             pack8_fp32_28_4(u, bias_sh, mode32, &l[half * 4], &m[half * 2], sm[half], h[half]);
         }
-        uint4* lp = reinterpret_cast<uint4*>(lo16 + g * 8);
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(lp),     "r"(l[0]), "r"(l[1]), "r"(l[2]), "r"(l[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(lp + 1), "r"(l[4]), "r"(l[5]), "r"(l[6]), "r"(l[7]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(mid8 + g * 4),  "r"(m[0]), "r"(m[1]), "r"(m[2]), "r"(m[3]));
-        asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(smid4 + g * 2), "r"(sm[0]), "r"(sm[1]));
-        asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(hi4 + g * 2),   "r"(h[0]),  "r"(h[1]));
+        uint4* lp = reinterpret_cast<uint4*>(lb + tx8);
+        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(lp),       "r"(l[0]), "r"(l[1]), "r"(l[2]), "r"(l[3]));
+        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(lp + 1),   "r"(l[4]), "r"(l[5]), "r"(l[6]), "r"(l[7]));
+        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(mb + tx4), "r"(m[0]), "r"(m[1]), "r"(m[2]), "r"(m[3]));
+        asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(smb + tx2), "r"(sm[0]), "r"(sm[1]));
+        asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(hb + tx2),  "r"(h[0]),  "r"(h[1]));
     }
 }
 
@@ -247,19 +273,28 @@ __global__ void unpack_fp32_24_8_kernel(const uint32_t* __restrict__ lo16,
                                         uint32_t* __restrict__ dst,
                                         size_t n_groups16,
                                         uint32_t bias_sh, uint32_t mode32) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t g = tid; g < n_groups16; g += st) {
+    const size_t st   = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint32_t tx = threadIdx.x;
+    const size_t tx16 = static_cast<size_t>(tx) << 4;
+    const size_t tx8  = static_cast<size_t>(tx) << 3;
+    const size_t tx4  = static_cast<size_t>(tx) << 2;
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < n_groups16; base += st) {
+        if (base + tx >= n_groups16) break;
+        const uint32_t* lb = lo16 + (base << 3); // CTA-uniform -> UDP
+        const uint32_t* mb = mid8 + (base << 2);
+        const uint32_t* hb = hi8  + (base << 2);
+        uint32_t*       db = dst  + (base << 4);
+        const uint32_t* lp = lb + tx8;
         uint32_t l[8], m[4], h[4];
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[0]),"=r"(l[1]),"=r"(l[2]),"=r"(l[3]) : "l"(lo16 + g * 8));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[4]),"=r"(l[5]),"=r"(l[6]),"=r"(l[7]) : "l"(lo16 + g * 8 + 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(m[0]),"=r"(m[1]),"=r"(m[2]),"=r"(m[3]) : "l"(mid8 + g * 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(h[0]),"=r"(h[1]),"=r"(h[2]),"=r"(h[3]) : "l"(hi8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[0]),"=r"(l[1]),"=r"(l[2]),"=r"(l[3]) : "l"(lp));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[4]),"=r"(l[5]),"=r"(l[6]),"=r"(l[7]) : "l"(lp + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(m[0]),"=r"(m[1]),"=r"(m[2]),"=r"(m[3]) : "l"(mb + tx4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(h[0]),"=r"(h[1]),"=r"(h[2]),"=r"(h[3]) : "l"(hb + tx4));
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             uint32_t u[4];
             unpack4_fp32_24_8(l[q * 2], l[q * 2 + 1], m[q], h[q], bias_sh, mode32, u);
-            reinterpret_cast<uint4*>(dst + g * 16)[q] = make_uint4(u[0], u[1], u[2], u[3]);
+            reinterpret_cast<uint4*>(db + tx16)[q] = make_uint4(u[0], u[1], u[2], u[3]);
         }
     }
 }
@@ -271,21 +306,32 @@ __global__ void unpack_fp32_28_4_kernel(const uint32_t* __restrict__ lo16,
                                         uint32_t* __restrict__ dst,
                                         size_t n_groups16,
                                         uint32_t bias_sh, uint32_t mode32) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t g = tid; g < n_groups16; g += st) {
+    const size_t st   = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint32_t tx = threadIdx.x;
+    const size_t tx16 = static_cast<size_t>(tx) << 4;
+    const size_t tx8  = static_cast<size_t>(tx) << 3;
+    const size_t tx4  = static_cast<size_t>(tx) << 2;
+    const size_t tx2  = static_cast<size_t>(tx) << 1;
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < n_groups16; base += st) {
+        if (base + tx >= n_groups16) break;
+        const uint32_t* lb  = lo16  + (base << 3); // CTA-uniform -> UDP
+        const uint32_t* mb  = mid8  + (base << 2);
+        const uint32_t* smb = smid4 + (base << 1);
+        const uint32_t* hb  = hi4   + (base << 1);
+        uint32_t*       db  = dst   + (base << 4);
+        const uint32_t* lp  = lb + tx8;
         uint32_t l[8], m[4], sm[2], h[2];
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[0]),"=r"(l[1]),"=r"(l[2]),"=r"(l[3]) : "l"(lo16 + g * 8));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[4]),"=r"(l[5]),"=r"(l[6]),"=r"(l[7]) : "l"(lo16 + g * 8 + 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(m[0]),"=r"(m[1]),"=r"(m[2]),"=r"(m[3]) : "l"(mid8 + g * 4));
-        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(sm[0]),"=r"(sm[1]) : "l"(smid4 + g * 2));
-        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(h[0]), "=r"(h[1])  : "l"(hi4 + g * 2));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[0]),"=r"(l[1]),"=r"(l[2]),"=r"(l[3]) : "l"(lp));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[4]),"=r"(l[5]),"=r"(l[6]),"=r"(l[7]) : "l"(lp + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(m[0]),"=r"(m[1]),"=r"(m[2]),"=r"(m[3]) : "l"(mb + tx4));
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(sm[0]),"=r"(sm[1]) : "l"(smb + tx2));
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(h[0]), "=r"(h[1])  : "l"(hb + tx2));
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
             uint32_t u[8];
             unpack8_fp32_28_4(&l[half * 4], &m[half * 2], sm[half], h[half], bias_sh, mode32, u);
-            reinterpret_cast<uint4*>(dst + g * 16)[half * 2 + 0] = make_uint4(u[0], u[1], u[2], u[3]);
-            reinterpret_cast<uint4*>(dst + g * 16)[half * 2 + 1] = make_uint4(u[4], u[5], u[6], u[7]);
+            reinterpret_cast<uint4*>(db + tx16)[half * 2 + 0] = make_uint4(u[0], u[1], u[2], u[3]);
+            reinterpret_cast<uint4*>(db + tx16)[half * 2 + 1] = make_uint4(u[4], u[5], u[6], u[7]);
         }
     }
 }
@@ -324,24 +370,36 @@ __global__ void fused_adamw_raw_kernel(float* __restrict__ P,
                                        const __nv_bfloat16* __restrict__ G,
                                        size_t n_groups16,
                                        AdamWHyper hp) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t g = tid; g < n_groups16; g += st) {
+    const size_t st   = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint32_t tx = threadIdx.x;
+    const size_t tx16 = static_cast<size_t>(tx) << 4;
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < n_groups16; base += st) {
+        if (base + tx >= n_groups16) break;
+        const size_t o16         = base << 4; // CTA-uniform -> UDP
+        const __nv_bfloat16* gb  = G + o16;
+        float*               pb  = P + o16;
+        float*               mb  = M + o16;
+        float*               vb  = V + o16;
+        const __nv_bfloat16* gp  = gb + tx16;
+        float*               pp  = pb + tx16;
+        float*               mp  = mb + tx16;
+        float*               vp  = vb + tx16;
+
         uint32_t gw[8];
         asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(gw[0]),"=r"(gw[1]),"=r"(gw[2]),"=r"(gw[3]) : "l"(G + g * 16));
+                     : "=r"(gw[0]),"=r"(gw[1]),"=r"(gw[2]),"=r"(gw[3]) : "l"(gp));
         asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(gw[4]),"=r"(gw[5]),"=r"(gw[6]),"=r"(gw[7]) : "l"(G + g * 16 + 8));
+                     : "=r"(gw[4]),"=r"(gw[5]),"=r"(gw[6]),"=r"(gw[7]) : "l"(gp + 8));
 
         float4 pv[4], mv[4], vv[4];
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                         : "=f"(pv[q].x),"=f"(pv[q].y),"=f"(pv[q].z),"=f"(pv[q].w) : "l"(P + g * 16 + q * 4));
+                         : "=f"(pv[q].x),"=f"(pv[q].y),"=f"(pv[q].z),"=f"(pv[q].w) : "l"(pp + q * 4));
             asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                         : "=f"(mv[q].x),"=f"(mv[q].y),"=f"(mv[q].z),"=f"(mv[q].w) : "l"(M + g * 16 + q * 4));
+                         : "=f"(mv[q].x),"=f"(mv[q].y),"=f"(mv[q].z),"=f"(mv[q].w) : "l"(mp + q * 4));
             asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                         : "=f"(vv[q].x),"=f"(vv[q].y),"=f"(vv[q].z),"=f"(vv[q].w) : "l"(V + g * 16 + q * 4));
+                         : "=f"(vv[q].x),"=f"(vv[q].y),"=f"(vv[q].z),"=f"(vv[q].w) : "l"(vp + q * 4));
         }
 
         #pragma unroll
@@ -361,11 +419,11 @@ __global__ void fused_adamw_raw_kernel(float* __restrict__ P,
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(P + g * 16 + q * 4), "f"(pv[q].x),"f"(pv[q].y),"f"(pv[q].z),"f"(pv[q].w));
+                         :: "l"(pp + q * 4), "f"(pv[q].x),"f"(pv[q].y),"f"(pv[q].z),"f"(pv[q].w));
             asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(M + g * 16 + q * 4), "f"(mv[q].x),"f"(mv[q].y),"f"(mv[q].z),"f"(mv[q].w));
+                         :: "l"(mp + q * 4), "f"(mv[q].x),"f"(mv[q].y),"f"(mv[q].z),"f"(mv[q].w));
             asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(V + g * 16 + q * 4), "f"(vv[q].x),"f"(vv[q].y),"f"(vv[q].z),"f"(vv[q].w));
+                         :: "l"(vp + q * 4), "f"(vv[q].x),"f"(vv[q].y),"f"(vv[q].z),"f"(vv[q].w));
         }
     }
 }
@@ -373,6 +431,81 @@ __global__ void fused_adamw_raw_kernel(float* __restrict__ P,
 // ============================================================================
 // 2. Zero-Plane 24+8 `v` FusedAdamW (bit-exact vs RAW, v byte-3 in COMP_GENERIC=1)
 // ============================================================================
+__device__ __forceinline__ void fused_adamw_zplane_v_group(
+    float* __restrict__ pb,
+    float* __restrict__ mb,
+    uint32_t* __restrict__ vlb,
+    uint32_t* __restrict__ vmb,
+    uint32_t* __restrict__ vhb,
+    const __nv_bfloat16* __restrict__ gb,
+    size_t tx16, size_t tx8, size_t tx4,
+    uint32_t v_bias_sh, uint32_t v_mode32,
+    const AdamWHyper& hp) {
+    const __nv_bfloat16* gp = gb + tx16;
+    float*               pp = pb + tx16;
+    float*               mp = mb + tx16;
+    uint32_t*            vlp32 = vlb + tx8;
+    uint32_t*            vmp32 = vmb + tx4;
+    uint32_t*            vhp32 = vhb + tx4;
+
+    uint32_t gw[8];
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(gw[0]),"=r"(gw[1]),"=r"(gw[2]),"=r"(gw[3]) : "l"(gp));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(gw[4]),"=r"(gw[5]),"=r"(gw[6]),"=r"(gw[7]) : "l"(gp + 8));
+
+    float4 pv[4], mv[4];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+                     : "=f"(pv[q].x),"=f"(pv[q].y),"=f"(pv[q].z),"=f"(pv[q].w) : "l"(pp + q * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+                     : "=f"(mv[q].x),"=f"(mv[q].y),"=f"(mv[q].z),"=f"(mv[q].w) : "l"(mp + q * 4));
+    }
+
+    uint32_t vl[8], vm[4], vh[4];
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(vlp32));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(vlp32 + 4));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(vmp32));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(vhp32));
+
+    uint32_t out_vl[8], out_vm[4], out_vh[4];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        uint32_t vu[4];
+        unpack4_fp32_24_8(vl[q * 2], vl[q * 2 + 1], vm[q], vh[q], v_bias_sh, v_mode32, vu);
+        float4 vv = make_float4(__uint_as_float(vu[0]), __uint_as_float(vu[1]),
+                                __uint_as_float(vu[2]), __uint_as_float(vu[3]));
+
+        uint32_t g01 = gw[q * 2 + 0], g23 = gw[q * 2 + 1];
+        float g0 = __uint_as_float((g01 & 0xFFFFu) << 16);
+        float g1 = __uint_as_float(g01 & 0xFFFF0000u);
+        float g2 = __uint_as_float((g23 & 0xFFFFu) << 16);
+        float g3 = __uint_as_float(g23 & 0xFFFF0000u);
+
+        adamw_step_scalar(pv[q].x, mv[q].x, vv.x, g0, hp);
+        adamw_step_scalar(pv[q].y, mv[q].y, vv.y, g1, hp);
+        adamw_step_scalar(pv[q].z, mv[q].z, vv.z, g2, hp);
+        adamw_step_scalar(pv[q].w, mv[q].w, vv.w, g3, hp);
+
+        uint32_t vu_out[4] = {__float_as_uint(vv.x), __float_as_uint(vv.y),
+                              __float_as_uint(vv.z), __float_as_uint(vv.w)};
+        pack4_fp32_24_8(vu_out, v_bias_sh, v_mode32, out_vl[q * 2], out_vl[q * 2 + 1], out_vm[q], out_vh[q]);
+    }
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(pp + q * 4), "f"(pv[q].x),"f"(pv[q].y),"f"(pv[q].z),"f"(pv[q].w));
+        asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(mp + q * 4), "f"(mv[q].x),"f"(mv[q].y),"f"(mv[q].z),"f"(mv[q].w));
+    }
+    uint4* vlp = reinterpret_cast<uint4*>(vlp32);
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp),     "r"(out_vl[0]), "r"(out_vl[1]), "r"(out_vl[2]), "r"(out_vl[3]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp + 1), "r"(out_vl[4]), "r"(out_vl[5]), "r"(out_vl[6]), "r"(out_vl[7]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vmp32),   "r"(out_vm[0]), "r"(out_vm[1]), "r"(out_vm[2]), "r"(out_vm[3]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vhp32),   "r"(out_vh[0]), "r"(out_vh[1]), "r"(out_vh[2]), "r"(out_vh[3]));
+}
+
 __global__ void fused_adamw_zplane_v_kernel(float* __restrict__ P,
                                             float* __restrict__ M,
                                             uint32_t* __restrict__ V_lo16,
@@ -382,71 +515,160 @@ __global__ void fused_adamw_zplane_v_kernel(float* __restrict__ P,
                                             size_t n_groups16,
                                             uint32_t v_bias_sh, uint32_t v_mode32,
                                             AdamWHyper hp) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t g = tid; g < n_groups16; g += st) {
-        uint32_t gw[8];
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(gw[0]),"=r"(gw[1]),"=r"(gw[2]),"=r"(gw[3]) : "l"(G + g * 16));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(gw[4]),"=r"(gw[5]),"=r"(gw[6]),"=r"(gw[7]) : "l"(G + g * 16 + 8));
+    const size_t st   = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint32_t tx = threadIdx.x;
+    const size_t tx16 = static_cast<size_t>(tx) << 4;
+    const size_t tx8  = static_cast<size_t>(tx) << 3;
+    const size_t tx4  = static_cast<size_t>(tx) << 2;
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < n_groups16; base += st) {
+        if (base + tx >= n_groups16) break;
+        const size_t o16 = base << 4; // CTA-uniform -> UDP (UIMAD/UIADD3)
+        const size_t o8  = base << 3;
+        const size_t o4  = base << 2;
+        fused_adamw_zplane_v_group(
+            P + o16, M + o16, V_lo16 + o8, V_mid8 + o4, V_hi8 + o4, G + o16,
+            tx16, tx8, tx4, v_bias_sh, v_mode32, hp);
+    }
+}
 
-        float4 pv[4], mv[4];
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                         : "=f"(pv[q].x),"=f"(pv[q].y),"=f"(pv[q].z),"=f"(pv[q].w) : "l"(P + g * 16 + q * 4));
-            asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                         : "=f"(mv[q].x),"=f"(mv[q].y),"=f"(mv[q].z),"=f"(mv[q].w) : "l"(M + g * 16 + q * 4));
+// Opt-in B300 (sm_103a) dual-die home-die write-partitioned ZP-V kernel (RD7 #027).
+__global__ void fused_adamw_zplane_v_die_local_kernel(float* __restrict__ P,
+                                                      float* __restrict__ M,
+                                                      uint32_t* __restrict__ V_lo16,
+                                                      uint32_t* __restrict__ V_mid8,
+                                                      uint32_t* __restrict__ V_hi8,
+                                                      const __nv_bfloat16* __restrict__ G,
+                                                      size_t n_groups16,
+                                                      uint32_t v_bias_sh, uint32_t v_mode32,
+                                                      AdamWHyper hp,
+                                                      DieWritePartitionView part) {
+    __shared__ uint32_t s_chunk_id;
+    const uint32_t smid   = read_smid();
+    const uint32_t my_die = (part.sm_die && smid < part.sm_count) ? (part.sm_die[smid] & 1u) : 0u;
+    const uint32_t tx     = threadIdx.x;
+    const size_t tx16     = static_cast<size_t>(tx) << 4;
+    const size_t tx8      = static_cast<size_t>(tx) << 3;
+    const size_t tx4      = static_cast<size_t>(tx) << 2;
+    uint32_t cid = 0;
+    while (claim_die_local_chunk(part, my_die, &s_chunk_id, &cid)) {
+        const uint32_t u_cid = static_cast<uint32_t>(warp_uniform_i32(static_cast<int>(cid)));
+        const size_t c_start = static_cast<size_t>(u_cid) * part.chunk_groups;
+        const size_t c_end   = (c_start + part.chunk_groups < n_groups16)
+                             ? (c_start + part.chunk_groups)
+                             : n_groups16;
+        for (size_t base = c_start; base < c_end; base += blockDim.x) {
+            if (base + tx < c_end) {
+                const size_t o16 = base << 4;
+                const size_t o8  = base << 3;
+                const size_t o4  = base << 2;
+                fused_adamw_zplane_v_group(
+                    P + o16, M + o16, V_lo16 + o8, V_mid8 + o4, V_hi8 + o4, G + o16,
+                    tx16, tx8, tx4, v_bias_sh, v_mode32, hp);
+            }
         }
-
-        uint32_t vl[8], vm[4], vh[4];
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(V_lo16 + g * 8));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(V_lo16 + g * 8 + 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(V_mid8 + g * 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(V_hi8 + g * 4));
-
-        uint32_t out_vl[8], out_vm[4], out_vh[4];
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            uint32_t vu[4];
-            unpack4_fp32_24_8(vl[q * 2], vl[q * 2 + 1], vm[q], vh[q], v_bias_sh, v_mode32, vu);
-            float4 vv = make_float4(__uint_as_float(vu[0]), __uint_as_float(vu[1]),
-                                    __uint_as_float(vu[2]), __uint_as_float(vu[3]));
-
-            uint32_t g01 = gw[q * 2 + 0], g23 = gw[q * 2 + 1];
-            float g0 = __uint_as_float((g01 & 0xFFFFu) << 16);
-            float g1 = __uint_as_float(g01 & 0xFFFF0000u);
-            float g2 = __uint_as_float((g23 & 0xFFFFu) << 16);
-            float g3 = __uint_as_float(g23 & 0xFFFF0000u);
-
-            adamw_step_scalar(pv[q].x, mv[q].x, vv.x, g0, hp);
-            adamw_step_scalar(pv[q].y, mv[q].y, vv.y, g1, hp);
-            adamw_step_scalar(pv[q].z, mv[q].z, vv.z, g2, hp);
-            adamw_step_scalar(pv[q].w, mv[q].w, vv.w, g3, hp);
-
-            uint32_t vu_out[4] = {__float_as_uint(vv.x), __float_as_uint(vv.y),
-                                  __float_as_uint(vv.z), __float_as_uint(vv.w)};
-            pack4_fp32_24_8(vu_out, v_bias_sh, v_mode32, out_vl[q * 2], out_vl[q * 2 + 1], out_vm[q], out_vh[q]);
-        }
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(P + g * 16 + q * 4), "f"(pv[q].x),"f"(pv[q].y),"f"(pv[q].z),"f"(pv[q].w));
-            asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(M + g * 16 + q * 4), "f"(mv[q].x),"f"(mv[q].y),"f"(mv[q].z),"f"(mv[q].w));
-        }
-        uint4* vlp = reinterpret_cast<uint4*>(V_lo16 + g * 8);
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp),     "r"(out_vl[0]), "r"(out_vl[1]), "r"(out_vl[2]), "r"(out_vl[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp + 1), "r"(out_vl[4]), "r"(out_vl[5]), "r"(out_vl[6]), "r"(out_vl[7]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(V_mid8 + g * 4), "r"(out_vm[0]), "r"(out_vm[1]), "r"(out_vm[2]), "r"(out_vm[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(V_hi8 + g * 4),  "r"(out_vh[0]), "r"(out_vh[1]), "r"(out_vh[2]), "r"(out_vh[3]));
     }
 }
 
 // ============================================================================
 // 3. Full Zero-Plane FusedAdamW: v (24+8) + m (28+4) + p (28+4) — saves 4 B / 26 B (15.4% DRAM!)
 // ============================================================================
+__device__ __forceinline__ void fused_adamw_zplane_pmv_group(
+    uint32_t* __restrict__ p_lob, uint32_t* __restrict__ p_mdb,
+    uint32_t* __restrict__ p_smb, uint32_t* __restrict__ p_hib,
+    uint32_t* __restrict__ m_lob, uint32_t* __restrict__ m_mdb,
+    uint32_t* __restrict__ m_smb, uint32_t* __restrict__ m_hib,
+    uint32_t* __restrict__ v_lob, uint32_t* __restrict__ v_mdb, uint32_t* __restrict__ v_hib,
+    const __nv_bfloat16* __restrict__ gb,
+    size_t tx16, size_t tx8, size_t tx4, size_t tx2,
+    uint32_t p_bias_sh, uint32_t p_mode32,
+    uint32_t m_bias_sh, uint32_t m_mode32,
+    uint32_t v_bias_sh, uint32_t v_mode32,
+    const AdamWHyper& hp) {
+    const __nv_bfloat16* gp = gb + tx16;
+    uint32_t* p_lo = p_lob + tx8; uint32_t* p_md = p_mdb + tx4;
+    uint32_t* p_sm = p_smb + tx2; uint32_t* p_hi = p_hib + tx2;
+    uint32_t* m_lo = m_lob + tx8; uint32_t* m_md = m_mdb + tx4;
+    uint32_t* m_sm = m_smb + tx2; uint32_t* m_hi = m_hib + tx2;
+    uint32_t* v_lo = v_lob + tx8; uint32_t* v_md = v_mdb + tx4; uint32_t* v_hi = v_hib + tx4;
+
+    uint32_t gw[8];
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(gw[0]),"=r"(gw[1]),"=r"(gw[2]),"=r"(gw[3]) : "l"(gp));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(gw[4]),"=r"(gw[5]),"=r"(gw[6]),"=r"(gw[7]) : "l"(gp + 8));
+
+    uint32_t pl[8], pm[4], ps[2], ph[2];
+    uint32_t ml[8], mm[4], ms[2], mh[2];
+    uint32_t vl[8], vm[4], vh[4];
+
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pl[0]),"=r"(pl[1]),"=r"(pl[2]),"=r"(pl[3]) : "l"(p_lo));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pl[4]),"=r"(pl[5]),"=r"(pl[6]),"=r"(pl[7]) : "l"(p_lo + 4));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pm[0]),"=r"(pm[1]),"=r"(pm[2]),"=r"(pm[3]) : "l"(p_md));
+    asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ps[0]),"=r"(ps[1]) : "l"(p_sm));
+    asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ph[0]),"=r"(ph[1]) : "l"(p_hi));
+
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(ml[0]),"=r"(ml[1]),"=r"(ml[2]),"=r"(ml[3]) : "l"(m_lo));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(ml[4]),"=r"(ml[5]),"=r"(ml[6]),"=r"(ml[7]) : "l"(m_lo + 4));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(mm[0]),"=r"(mm[1]),"=r"(mm[2]),"=r"(mm[3]) : "l"(m_md));
+    asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ms[0]),"=r"(ms[1]) : "l"(m_sm));
+    asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(mh[0]),"=r"(mh[1]) : "l"(m_hi));
+
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(v_lo));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(v_lo + 4));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(v_md));
+    asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(v_hi));
+
+    uint32_t opl[8], opm[4], ops[2], oph[2];
+    uint32_t oml[8], omm[4], oms[2], omh[2];
+    uint32_t ovl[8], ovm[4], ovh[4];
+
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        uint32_t pu[8], mu[8], vu[8];
+        unpack8_fp32_28_4(&pl[half * 4], &pm[half * 2], ps[half], ph[half], p_bias_sh, p_mode32, pu);
+        unpack8_fp32_28_4(&ml[half * 4], &mm[half * 2], ms[half], mh[half], m_bias_sh, m_mode32, mu);
+        unpack4_fp32_24_8(vl[half * 4 + 0], vl[half * 4 + 1], vm[half * 2 + 0], vh[half * 2 + 0], v_bias_sh, v_mode32, &vu[0]);
+        unpack4_fp32_24_8(vl[half * 4 + 2], vl[half * 4 + 3], vm[half * 2 + 1], vh[half * 2 + 1], v_bias_sh, v_mode32, &vu[4]);
+
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint32_t gw_k = gw[half * 4 + (k >> 1)];
+            float gv = (k & 1) ? __uint_as_float(gw_k & 0xFFFF0000u) : __uint_as_float((gw_k & 0xFFFFu) << 16);
+            float pf = __uint_as_float(pu[k]);
+            float mf = __uint_as_float(mu[k]);
+            float vf = __uint_as_float(vu[k]);
+            adamw_step_scalar(pf, mf, vf, gv, hp);
+            pu[k] = __float_as_uint(pf);
+            mu[k] = __float_as_uint(mf);
+            vu[k] = __float_as_uint(vf);
+        }
+        pack8_fp32_28_4(pu, p_bias_sh, p_mode32, &opl[half * 4], &opm[half * 2], ops[half], oph[half]);
+        pack8_fp32_28_4(mu, m_bias_sh, m_mode32, &oml[half * 4], &omm[half * 2], oms[half], omh[half]);
+        pack4_fp32_24_8(&vu[0], v_bias_sh, v_mode32, ovl[half * 4 + 0], ovl[half * 4 + 1], ovm[half * 2 + 0], ovh[half * 2 + 0]);
+        pack4_fp32_24_8(&vu[4], v_bias_sh, v_mode32, ovl[half * 4 + 2], ovl[half * 4 + 3], ovm[half * 2 + 1], ovh[half * 2 + 1]);
+    }
+
+    uint4* plp = reinterpret_cast<uint4*>(p_lo);
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(plp),     "r"(opl[0]), "r"(opl[1]), "r"(opl[2]), "r"(opl[3]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(plp + 1), "r"(opl[4]), "r"(opl[5]), "r"(opl[6]), "r"(opl[7]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(p_md),    "r"(opm[0]), "r"(opm[1]), "r"(opm[2]), "r"(opm[3]));
+    asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(p_sm),    "r"(ops[0]), "r"(ops[1]));
+    asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(p_hi),    "r"(oph[0]), "r"(oph[1]));
+
+    uint4* mlp = reinterpret_cast<uint4*>(m_lo);
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(mlp),     "r"(oml[0]), "r"(oml[1]), "r"(oml[2]), "r"(oml[3]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(mlp + 1), "r"(oml[4]), "r"(oml[5]), "r"(oml[6]), "r"(oml[7]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(m_md),    "r"(omm[0]), "r"(omm[1]), "r"(omm[2]), "r"(omm[3]));
+    asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(m_sm),    "r"(oms[0]), "r"(oms[1]));
+    asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(m_hi),    "r"(omh[0]), "r"(omh[1]));
+
+    uint4* vlp = reinterpret_cast<uint4*>(v_lo);
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp),     "r"(ovl[0]), "r"(ovl[1]), "r"(ovl[2]), "r"(ovl[3]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp + 1), "r"(ovl[4]), "r"(ovl[5]), "r"(ovl[6]), "r"(ovl[7]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(v_md),    "r"(ovm[0]), "r"(ovm[1]), "r"(ovm[2]), "r"(ovm[3]));
+    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(v_hi),    "r"(ovh[0]), "r"(ovh[1]), "r"(ovh[2]), "r"(ovh[3]));
+}
+
 __global__ void fused_adamw_zplane_pmv_kernel(
     uint32_t* __restrict__ P_lo16, uint32_t* __restrict__ P_mid8, uint32_t* __restrict__ P_smid4, uint32_t* __restrict__ P_hi4,
     uint32_t* __restrict__ M_lo16, uint32_t* __restrict__ M_mid8, uint32_t* __restrict__ M_smid4, uint32_t* __restrict__ M_hi4,
@@ -457,100 +679,133 @@ __global__ void fused_adamw_zplane_pmv_kernel(
     uint32_t m_bias_sh, uint32_t m_mode32,
     uint32_t v_bias_sh, uint32_t v_mode32,
     AdamWHyper hp) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t g = tid; g < n_groups16; g += st) {
-        uint32_t gw[8];
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(gw[0]),"=r"(gw[1]),"=r"(gw[2]),"=r"(gw[3]) : "l"(G + g * 16));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(gw[4]),"=r"(gw[5]),"=r"(gw[6]),"=r"(gw[7]) : "l"(G + g * 16 + 8));
-
-        uint32_t pl[8], pm[4], ps[2], ph[2];
-        uint32_t ml[8], mm[4], ms[2], mh[2];
-        uint32_t vl[8], vm[4], vh[4];
-
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pl[0]),"=r"(pl[1]),"=r"(pl[2]),"=r"(pl[3]) : "l"(P_lo16 + g * 8));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pl[4]),"=r"(pl[5]),"=r"(pl[6]),"=r"(pl[7]) : "l"(P_lo16 + g * 8 + 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pm[0]),"=r"(pm[1]),"=r"(pm[2]),"=r"(pm[3]) : "l"(P_mid8 + g * 4));
-        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ps[0]),"=r"(ps[1]) : "l"(P_smid4 + g * 2));
-        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ph[0]),"=r"(ph[1]) : "l"(P_hi4 + g * 2));
-
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(ml[0]),"=r"(ml[1]),"=r"(ml[2]),"=r"(ml[3]) : "l"(M_lo16 + g * 8));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(ml[4]),"=r"(ml[5]),"=r"(ml[6]),"=r"(ml[7]) : "l"(M_lo16 + g * 8 + 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(mm[0]),"=r"(mm[1]),"=r"(mm[2]),"=r"(mm[3]) : "l"(M_mid8 + g * 4));
-        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ms[0]),"=r"(ms[1]) : "l"(M_smid4 + g * 2));
-        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(mh[0]),"=r"(mh[1]) : "l"(M_hi4 + g * 2));
-
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(V_lo16 + g * 8));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(V_lo16 + g * 8 + 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(V_mid8 + g * 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(V_hi8 + g * 4));
-
-        uint32_t opl[8], opm[4], ops[2], oph[2];
-        uint32_t oml[8], omm[4], oms[2], omh[2];
-        uint32_t ovl[8], ovm[4], ovh[4];
-
-        #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            uint32_t pu[8], mu[8], vu[8];
-            unpack8_fp32_28_4(&pl[half * 4], &pm[half * 2], ps[half], ph[half], p_bias_sh, p_mode32, pu);
-            unpack8_fp32_28_4(&ml[half * 4], &mm[half * 2], ms[half], mh[half], m_bias_sh, m_mode32, mu);
-            unpack4_fp32_24_8(vl[half * 4 + 0], vl[half * 4 + 1], vm[half * 2 + 0], vh[half * 2 + 0], v_bias_sh, v_mode32, &vu[0]);
-            unpack4_fp32_24_8(vl[half * 4 + 2], vl[half * 4 + 3], vm[half * 2 + 1], vh[half * 2 + 1], v_bias_sh, v_mode32, &vu[4]);
-
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                uint32_t gw_k = gw[half * 4 + (k >> 1)];
-                float gv = (k & 1) ? __uint_as_float(gw_k & 0xFFFF0000u) : __uint_as_float((gw_k & 0xFFFFu) << 16);
-                float pf = __uint_as_float(pu[k]);
-                float mf = __uint_as_float(mu[k]);
-                float vf = __uint_as_float(vu[k]);
-                adamw_step_scalar(pf, mf, vf, gv, hp);
-                pu[k] = __float_as_uint(pf);
-                mu[k] = __float_as_uint(mf);
-                vu[k] = __float_as_uint(vf);
-            }
-            pack8_fp32_28_4(pu, p_bias_sh, p_mode32, &opl[half * 4], &opm[half * 2], ops[half], oph[half]);
-            pack8_fp32_28_4(mu, m_bias_sh, m_mode32, &oml[half * 4], &omm[half * 2], oms[half], omh[half]);
-            pack4_fp32_24_8(&vu[0], v_bias_sh, v_mode32, ovl[half * 4 + 0], ovl[half * 4 + 1], ovm[half * 2 + 0], ovh[half * 2 + 0]);
-            pack4_fp32_24_8(&vu[4], v_bias_sh, v_mode32, ovl[half * 4 + 2], ovl[half * 4 + 3], ovm[half * 2 + 1], ovh[half * 2 + 1]);
-        }
-
-        uint4* plp = reinterpret_cast<uint4*>(P_lo16 + g * 8);
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(plp),     "r"(opl[0]), "r"(opl[1]), "r"(opl[2]), "r"(opl[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(plp + 1), "r"(opl[4]), "r"(opl[5]), "r"(opl[6]), "r"(opl[7]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(P_mid8 + g * 4),  "r"(opm[0]), "r"(opm[1]), "r"(opm[2]), "r"(opm[3]));
-        asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(P_smid4 + g * 2), "r"(ops[0]), "r"(ops[1]));
-        asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(P_hi4 + g * 2),   "r"(oph[0]), "r"(oph[1]));
-
-        uint4* mlp = reinterpret_cast<uint4*>(M_lo16 + g * 8);
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(mlp),     "r"(oml[0]), "r"(oml[1]), "r"(oml[2]), "r"(oml[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(mlp + 1), "r"(oml[4]), "r"(oml[5]), "r"(oml[6]), "r"(oml[7]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(M_mid8 + g * 4),  "r"(omm[0]), "r"(omm[1]), "r"(omm[2]), "r"(omm[3]));
-        asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(M_smid4 + g * 2), "r"(oms[0]), "r"(oms[1]));
-        asm volatile("st.global.v2.b32 [%0], {%1,%2};"       :: "l"(M_hi4 + g * 2),   "r"(omh[0]), "r"(omh[1]));
-
-        uint4* vlp = reinterpret_cast<uint4*>(V_lo16 + g * 8);
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp),     "r"(ovl[0]), "r"(ovl[1]), "r"(ovl[2]), "r"(ovl[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp + 1), "r"(ovl[4]), "r"(ovl[5]), "r"(ovl[6]), "r"(ovl[7]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(V_mid8 + g * 4), "r"(ovm[0]), "r"(ovm[1]), "r"(ovm[2]), "r"(ovm[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(V_hi8 + g * 4),  "r"(ovh[0]), "r"(ovh[1]), "r"(ovh[2]), "r"(ovh[3]));
+    const size_t st   = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint32_t tx = threadIdx.x;
+    const size_t tx16 = static_cast<size_t>(tx) << 4;
+    const size_t tx8  = static_cast<size_t>(tx) << 3;
+    const size_t tx4  = static_cast<size_t>(tx) << 2;
+    const size_t tx2  = static_cast<size_t>(tx) << 1;
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < n_groups16; base += st) {
+        if (base + tx >= n_groups16) break;
+        const size_t o16 = base << 4; // CTA-uniform -> UDP (UIMAD/UIADD3)
+        const size_t o8  = base << 3;
+        const size_t o4  = base << 2;
+        const size_t o2  = base << 1;
+        fused_adamw_zplane_pmv_group(
+            P_lo16 + o8, P_mid8 + o4, P_smid4 + o2, P_hi4 + o2,
+            M_lo16 + o8, M_mid8 + o4, M_smid4 + o2, M_hi4 + o2,
+            V_lo16 + o8, V_mid8 + o4, V_hi8 + o4,
+            G + o16, tx16, tx8, tx4, tx2,
+            p_bias_sh, p_mode32, m_bias_sh, m_mode32, v_bias_sh, v_mode32, hp);
     }
+}
+
+// Opt-in B300 (sm_103a) dual-die home-die write-partitioned ZP-PMV kernel (RD7 #027).
+__global__ void fused_adamw_zplane_pmv_die_local_kernel(
+    uint32_t* __restrict__ P_lo16, uint32_t* __restrict__ P_mid8, uint32_t* __restrict__ P_smid4, uint32_t* __restrict__ P_hi4,
+    uint32_t* __restrict__ M_lo16, uint32_t* __restrict__ M_mid8, uint32_t* __restrict__ M_smid4, uint32_t* __restrict__ M_hi4,
+    uint32_t* __restrict__ V_lo16, uint32_t* __restrict__ V_mid8, uint32_t* __restrict__ V_hi8,
+    const __nv_bfloat16* __restrict__ G,
+    size_t n_groups16,
+    uint32_t p_bias_sh, uint32_t p_mode32,
+    uint32_t m_bias_sh, uint32_t m_mode32,
+    uint32_t v_bias_sh, uint32_t v_mode32,
+    AdamWHyper hp,
+    DieWritePartitionView part) {
+    __shared__ uint32_t s_chunk_id;
+    const uint32_t smid   = read_smid();
+    const uint32_t my_die = (part.sm_die && smid < part.sm_count) ? (part.sm_die[smid] & 1u) : 0u;
+    const uint32_t tx     = threadIdx.x;
+    const size_t tx16     = static_cast<size_t>(tx) << 4;
+    const size_t tx8      = static_cast<size_t>(tx) << 3;
+    const size_t tx4      = static_cast<size_t>(tx) << 2;
+    const size_t tx2      = static_cast<size_t>(tx) << 1;
+    uint32_t cid = 0;
+    while (claim_die_local_chunk(part, my_die, &s_chunk_id, &cid)) {
+        const uint32_t u_cid = static_cast<uint32_t>(warp_uniform_i32(static_cast<int>(cid)));
+        const size_t c_start = static_cast<size_t>(u_cid) * part.chunk_groups;
+        const size_t c_end   = (c_start + part.chunk_groups < n_groups16)
+                             ? (c_start + part.chunk_groups)
+                             : n_groups16;
+        for (size_t base = c_start; base < c_end; base += blockDim.x) {
+            if (base + tx < c_end) {
+                const size_t o16 = base << 4;
+                const size_t o8  = base << 3;
+                const size_t o4  = base << 2;
+                const size_t o2  = base << 1;
+                fused_adamw_zplane_pmv_group(
+                    P_lo16 + o8, P_mid8 + o4, P_smid4 + o2, P_hi4 + o2,
+                    M_lo16 + o8, M_mid8 + o4, M_smid4 + o2, M_hi4 + o2,
+                    V_lo16 + o8, V_mid8 + o4, V_hi8 + o4,
+                    G + o16, tx16, tx8, tx4, tx2,
+                    p_bias_sh, p_mode32, m_bias_sh, m_mode32, v_bias_sh, v_mode32, hp);
+            }
+        }
+    }
+}
+
+// Host launch helpers selecting linear default or opt-in B300 die-local write path.
+inline void launch_fused_adamw_zplane_v(int blocks,
+                                        float* P, float* M,
+                                        uint32_t* V_lo16, uint32_t* V_mid8, uint32_t* V_hi8,
+                                        const __nv_bfloat16* G, size_t n_groups16,
+                                        uint32_t v_bias_sh, uint32_t v_mode32, AdamWHyper hp,
+                                        const DieWritePartition* die_part = nullptr,
+                                        cudaStream_t stream = nullptr) {
+    if (die_part != nullptr && die_part->d_die_cursor != nullptr) {
+        die_part->reset_cursors(stream);
+        fused_adamw_zplane_v_die_local_kernel<<<blocks, 256, 0, stream>>>(
+            P, M, V_lo16, V_mid8, V_hi8, G, n_groups16, v_bias_sh, v_mode32, hp, die_part->view());
+        return;
+    }
+    fused_adamw_zplane_v_kernel<<<blocks, 256, 0, stream>>>(
+        P, M, V_lo16, V_mid8, V_hi8, G, n_groups16, v_bias_sh, v_mode32, hp);
+}
+
+inline void launch_fused_adamw_zplane_pmv(
+    int blocks,
+    uint32_t* P_lo16, uint32_t* P_mid8, uint32_t* P_smid4, uint32_t* P_hi4,
+    uint32_t* M_lo16, uint32_t* M_mid8, uint32_t* M_smid4, uint32_t* M_hi4,
+    uint32_t* V_lo16, uint32_t* V_mid8, uint32_t* V_hi8,
+    const __nv_bfloat16* G, size_t n_groups16,
+    uint32_t p_bias_sh, uint32_t p_mode32,
+    uint32_t m_bias_sh, uint32_t m_mode32,
+    uint32_t v_bias_sh, uint32_t v_mode32,
+    AdamWHyper hp,
+    const DieWritePartition* die_part = nullptr,
+    cudaStream_t stream = nullptr) {
+    if (die_part != nullptr && die_part->d_die_cursor != nullptr) {
+        die_part->reset_cursors(stream);
+        fused_adamw_zplane_pmv_die_local_kernel<<<blocks, 256, 0, stream>>>(
+            P_lo16, P_mid8, P_smid4, P_hi4,
+            M_lo16, M_mid8, M_smid4, M_hi4,
+            V_lo16, V_mid8, V_hi8, G, n_groups16,
+            p_bias_sh, p_mode32, m_bias_sh, m_mode32, v_bias_sh, v_mode32, hp, die_part->view());
+        return;
+    }
+    fused_adamw_zplane_pmv_kernel<<<blocks, 256, 0, stream>>>(
+        P_lo16, P_mid8, P_smid4, P_hi4,
+        M_lo16, M_mid8, M_smid4, M_hi4,
+        V_lo16, V_mid8, V_hi8, G, n_groups16,
+        p_bias_sh, p_mode32, m_bias_sh, m_mode32, v_bias_sh, v_mode32, hp);
 }
 
 // ============================================================================
 // 4. Isolated FP32 `v` Zero-Plane 24+8 Read-Only & R+W microbenchmark
 // ============================================================================
 __global__ void fp32_v_raw_rw_kernel(float* __restrict__ V, size_t n_groups16, float beta2, float c_g2) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t g = tid; g < n_groups16; g += st) {
+    const size_t st   = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint32_t tx = threadIdx.x;
+    const size_t tx16 = static_cast<size_t>(tx) << 4;
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < n_groups16; base += st) {
+        if (base + tx >= n_groups16) break;
+        float* vb = V + (base << 4); // CTA-uniform -> UDP
+        float* vp = vb + tx16;
         float4 vv[4];
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
-                         : "=f"(vv[q].x),"=f"(vv[q].y),"=f"(vv[q].z),"=f"(vv[q].w) : "l"(V + g * 16 + q * 4));
+                         : "=f"(vv[q].x),"=f"(vv[q].y),"=f"(vv[q].z),"=f"(vv[q].w) : "l"(vp + q * 4));
         }
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
@@ -559,7 +814,7 @@ __global__ void fp32_v_raw_rw_kernel(float* __restrict__ V, size_t n_groups16, f
             vv[q].z = fmaf(beta2, vv[q].z, c_g2);
             vv[q].w = fmaf(beta2, vv[q].w, c_g2);
             asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(V + g * 16 + q * 4), "f"(vv[q].x),"f"(vv[q].y),"f"(vv[q].z),"f"(vv[q].w));
+                         :: "l"(vp + q * 4), "f"(vv[q].x),"f"(vv[q].y),"f"(vv[q].z),"f"(vv[q].w));
         }
     }
 }
@@ -570,14 +825,23 @@ __global__ void fp32_v_zplane_rw_kernel(uint32_t* __restrict__ V_lo16,
                                         size_t n_groups16,
                                         uint32_t v_bias_sh, uint32_t v_mode32,
                                         float beta2, float c_g2) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t g = tid; g < n_groups16; g += st) {
+    const size_t st   = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint32_t tx = threadIdx.x;
+    const size_t tx8  = static_cast<size_t>(tx) << 3;
+    const size_t tx4  = static_cast<size_t>(tx) << 2;
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < n_groups16; base += st) {
+        if (base + tx >= n_groups16) break;
+        uint32_t* vlb = V_lo16 + (base << 3); // CTA-uniform -> UDP
+        uint32_t* vmb = V_mid8 + (base << 2);
+        uint32_t* vhb = V_hi8  + (base << 2);
+        uint32_t* vlp32 = vlb + tx8;
+        uint32_t* vmp32 = vmb + tx4;
+        uint32_t* vhp32 = vhb + tx4;
         uint32_t vl[8], vm[4], vh[4];
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(V_lo16 + g * 8));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(V_lo16 + g * 8 + 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(V_mid8 + g * 4));
-        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(V_hi8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(vlp32));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(vlp32 + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(vmp32));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(vhp32));
 
         uint32_t ovl[8], ovm[4], ovh[4];
         #pragma unroll
@@ -591,11 +855,11 @@ __global__ void fp32_v_zplane_rw_kernel(uint32_t* __restrict__ V_lo16,
             }
             pack4_fp32_24_8(vu, v_bias_sh, v_mode32, ovl[q * 2], ovl[q * 2 + 1], ovm[q], ovh[q]);
         }
-        uint4* vlp = reinterpret_cast<uint4*>(V_lo16 + g * 8);
+        uint4* vlp = reinterpret_cast<uint4*>(vlp32);
         asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp),     "r"(ovl[0]), "r"(ovl[1]), "r"(ovl[2]), "r"(ovl[3]));
         asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vlp + 1), "r"(ovl[4]), "r"(ovl[5]), "r"(ovl[6]), "r"(ovl[7]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(V_mid8 + g * 4), "r"(ovm[0]), "r"(ovm[1]), "r"(ovm[2]), "r"(ovm[3]));
-        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(V_hi8 + g * 4),  "r"(ovh[0]), "r"(ovh[1]), "r"(ovh[2]), "r"(ovh[3]));
+        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vmp32),   "r"(ovm[0]), "r"(ovm[1]), "r"(ovm[2]), "r"(ovm[3]));
+        asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(vhp32),   "r"(ovh[0]), "r"(ovh[1]), "r"(ovh[2]), "r"(ovh[3]));
     }
 }
 
@@ -613,9 +877,11 @@ static inline uint64_t sm64(uint64_t& x) {
 int main(int argc, char** argv) {
     using namespace zplane;
     bool verify_only = false;
+    bool die_local = b300_die_local_writes_enabled();
     size_t n_mb = 512; // 512 MiB per FP32 tensor = 134,217,728 parameters (~134M params!)
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--verify-only") == 0) verify_only = true;
+        else if (strcmp(argv[i], "--b300-die-local") == 0) die_local = true;
         else if (strcmp(argv[i], "--mb") == 0 && i + 1 < argc) n_mb = static_cast<size_t>(atoi(argv[++i]));
     }
     if (verify_only) n_mb = 16;
@@ -625,8 +891,9 @@ int main(int argc, char** argv) {
     ZPLANE_CHECK_CUDA(cudaGetDevice(&dev));
     cudaDeviceProp dp;
     ZPLANE_CHECK_CUDA(cudaGetDeviceProperties(&dp, dev));
-    printf("Device %d: %s (SM %d.%d, %d SMs, L2=%.1f MiB)\n",
-           dev, dp.name, dp.major, dp.minor, dp.multiProcessorCount, dp.l2CacheSize / (1024.0 * 1024.0));
+    printf("Device %d: %s (SM %d.%d, %d SMs, L2=%.1f MiB)%s\n",
+           dev, dp.name, dp.major, dp.minor, dp.multiProcessorCount, dp.l2CacheSize / (1024.0 * 1024.0),
+           die_local ? " [ZPLANE_B300_DIE_LOCAL_WRITES=1]" : "");
 
     const size_t SZ = n_mb * 1024ULL * 1024ULL;
     const size_t N  = SZ / sizeof(float);
@@ -702,6 +969,18 @@ int main(int argc, char** argv) {
     hp.inv_bc1 = 1.0f / (1.0f - powf(hp.beta1, 100.0f));
     hp.inv_bc2 = 1.0f / (1.0f - powf(hp.beta2, 100.0f));
 
+    DieWritePartition die_part;
+    const DieWritePartition* die_ptr = nullptr;
+    if (die_local) {
+        // Probe strictly on uncompressed COMP_NONE plane `d_p_lo` via ATOMG.ADD (RD7 #027).
+        die_part.init_from_atomg_probe(d_p_lo.as<uint32_t>(), NG16, /*groups_per_chunk=*/1024, /*u32_per_group=*/8);
+        printf("  B300 ATOMG die probe: dual_die=%d, sm_split=%u+%u, sm_spread=%llu cyc, chunks=%u+%u\n",
+               die_part.is_dual_die ? 1 : 0, die_part.die_sm_count[0], die_part.die_sm_count[1],
+               static_cast<unsigned long long>(die_part.observed_sm_spread_cyc),
+               die_part.die_chunk_count[0], die_part.die_chunk_count[1]);
+        die_ptr = &die_part;
+    }
+
     // ========================================================================
     // 1. Multi-step bit-exact verification (5 consecutive optimizer steps!)
     // ========================================================================
@@ -728,10 +1007,10 @@ int main(int argc, char** argv) {
     // Verify ZP-V (24+8 on v)
     reset_all();
     for (int step = 0; step < 5; ++step) {
-        fused_adamw_zplane_v_kernel<<<blocks, 256>>>(
-            d_p_raw.as<float>(), d_m_raw.as<float>(),
+        launch_fused_adamw_zplane_v(
+            blocks, d_p_raw.as<float>(), d_m_raw.as<float>(),
             d_v_lo.as<uint32_t>(), d_v_md.as<uint32_t>(), d_v_hc.as<uint32_t>(),
-            d_g.as<__nv_bfloat16>(), NG16, cal_v.bias_sh(), cal_v.mode32(), hp);
+            d_g.as<__nv_bfloat16>(), NG16, cal_v.bias_sh(), cal_v.mode32(), hp, die_ptr);
     }
     unpack_fp32_24_8_kernel<<<blocks, 256>>>(d_v_lo.as<uint32_t>(), d_v_md.as<uint32_t>(), d_v_hc.as<uint32_t>(), d_tmp.as<uint32_t>(), NG16, cal_v.bias_sh(), cal_v.mode32());
     ZPLANE_CHECK_CUDA(cudaDeviceSynchronize());
@@ -742,12 +1021,13 @@ int main(int argc, char** argv) {
     // Verify ZP-PMV (28+4 on p, m + 24+8 on v)
     reset_all();
     for (int step = 0; step < 5; ++step) {
-        fused_adamw_zplane_pmv_kernel<<<blocks, 256>>>(
+        launch_fused_adamw_zplane_pmv(
+            blocks,
             d_p_lo.as<uint32_t>(), d_p_md.as<uint32_t>(), d_p_sm.as<uint32_t>(), d_p_hc.as<uint32_t>(),
             d_m_lo.as<uint32_t>(), d_m_md.as<uint32_t>(), d_m_sm.as<uint32_t>(), d_m_hc.as<uint32_t>(),
             d_v_lo.as<uint32_t>(), d_v_md.as<uint32_t>(), d_v_hc.as<uint32_t>(),
             d_g.as<__nv_bfloat16>(), NG16,
-            cal_p.bias_sh(), cal_p.mode32(), cal_m.bias_sh(), cal_m.mode32(), cal_v.bias_sh(), cal_v.mode32(), hp);
+            cal_p.bias_sh(), cal_p.mode32(), cal_m.bias_sh(), cal_m.mode32(), cal_v.bias_sh(), cal_v.mode32(), hp, die_ptr);
     }
     unpack_fp32_28_4_kernel<<<blocks, 256>>>(d_p_lo.as<uint32_t>(), d_p_md.as<uint32_t>(), d_p_sm.as<uint32_t>(), d_p_hc.as<uint32_t>(), d_tmp.as<uint32_t>(), NG16, cal_p.bias_sh(), cal_p.mode32());
     ZPLANE_CHECK_CUDA(cudaDeviceSynchronize());
@@ -828,39 +1108,43 @@ int main(int argc, char** argv) {
         // 2. Full FusedAdamW: ZP-V (24+8 on v only)
         reset_all();
         double tf_v_nocmp = bench_cold([&]() {
-            fused_adamw_zplane_v_kernel<<<blocks, 256>>>(d_p_raw.as<float>(), d_m_raw.as<float>(), d_v_lo.as<uint32_t>(), d_v_md.as<uint32_t>(), d_v_hu.as<uint32_t>(), d_g.as<__nv_bfloat16>(), NG16, cal_v.bias_sh(), cal_v.mode32(), hp);
+            launch_fused_adamw_zplane_v(blocks, d_p_raw.as<float>(), d_m_raw.as<float>(), d_v_lo.as<uint32_t>(), d_v_md.as<uint32_t>(), d_v_hu.as<uint32_t>(), d_g.as<__nv_bfloat16>(), NG16, cal_v.bias_sh(), cal_v.mode32(), hp, die_ptr);
         }, 15);
         printf("  [Control] FusedAdamW ZP-V NOCMP      : %6.3f ms (%6.1f GB/s)\n", tf_v_nocmp, gb_full / (tf_v_nocmp / 1e3));
         reset_all();
         bench_pair("FusedAdamW ZP-V (24+8 on v)",
                    [&]() { fused_adamw_raw_kernel<<<blocks, 256>>>(d_p_raw.as<float>(), d_m_raw.as<float>(), d_v_raw.as<float>(), d_g.as<__nv_bfloat16>(), NG16, hp); },
-                   [&]() { fused_adamw_zplane_v_kernel<<<blocks, 256>>>(d_p_raw.as<float>(), d_m_raw.as<float>(), d_v_lo.as<uint32_t>(), d_v_md.as<uint32_t>(), d_v_hc.as<uint32_t>(), d_g.as<__nv_bfloat16>(), NG16, cal_v.bias_sh(), cal_v.mode32(), hp); },
+                   [&]() { launch_fused_adamw_zplane_v(blocks, d_p_raw.as<float>(), d_m_raw.as<float>(), d_v_lo.as<uint32_t>(), d_v_md.as<uint32_t>(), d_v_hc.as<uint32_t>(), d_g.as<__nv_bfloat16>(), NG16, cal_v.bias_sh(), cal_v.mode32(), hp, die_ptr); },
                    gb_full, 15);
 
         // 3. Full FusedAdamW: ZP-PMV (28+4 on p, m + 24+8 on v)
         reset_all();
         double tf_pmv_nocmp = bench_cold([&]() {
-            fused_adamw_zplane_pmv_kernel<<<blocks, 256>>>(
+            launch_fused_adamw_zplane_pmv(
+                blocks,
                 d_p_lo.as<uint32_t>(), d_p_md.as<uint32_t>(), d_p_sm.as<uint32_t>(), d_p_hu.as<uint32_t>(),
                 d_m_lo.as<uint32_t>(), d_m_md.as<uint32_t>(), d_m_sm.as<uint32_t>(), d_m_hu.as<uint32_t>(),
                 d_v_lo.as<uint32_t>(), d_v_md.as<uint32_t>(), d_v_hu.as<uint32_t>(),
                 d_g.as<__nv_bfloat16>(), NG16,
-                cal_p.bias_sh(), cal_p.mode32(), cal_m.bias_sh(), cal_m.mode32(), cal_v.bias_sh(), cal_v.mode32(), hp);
+                cal_p.bias_sh(), cal_p.mode32(), cal_m.bias_sh(), cal_m.mode32(), cal_v.bias_sh(), cal_v.mode32(), hp, die_ptr);
         }, 15);
         printf("  [Control] FusedAdamW ZP-PMV NOCMP    : %6.3f ms (%6.1f GB/s)\n", tf_pmv_nocmp, gb_full / (tf_pmv_nocmp / 1e3));
         reset_all();
         bench_pair("FusedAdamW ZP-PMV (28+4 p,m + 24+8 v)",
                    [&]() { fused_adamw_raw_kernel<<<blocks, 256>>>(d_p_raw.as<float>(), d_m_raw.as<float>(), d_v_raw.as<float>(), d_g.as<__nv_bfloat16>(), NG16, hp); },
-                   [&]() { fused_adamw_zplane_pmv_kernel<<<blocks, 256>>>(
+                   [&]() { launch_fused_adamw_zplane_pmv(
+                       blocks,
                        d_p_lo.as<uint32_t>(), d_p_md.as<uint32_t>(), d_p_sm.as<uint32_t>(), d_p_hc.as<uint32_t>(),
                        d_m_lo.as<uint32_t>(), d_m_md.as<uint32_t>(), d_m_sm.as<uint32_t>(), d_m_hc.as<uint32_t>(),
                        d_v_lo.as<uint32_t>(), d_v_md.as<uint32_t>(), d_v_hc.as<uint32_t>(),
                        d_g.as<__nv_bfloat16>(), NG16,
-                       cal_p.bias_sh(), cal_p.mode32(), cal_m.bias_sh(), cal_m.mode32(), cal_v.bias_sh(), cal_v.mode32(), hp); },
+                       cal_p.bias_sh(), cal_p.mode32(), cal_m.bias_sh(), cal_m.mode32(), cal_v.bias_sh(), cal_v.mode32(), hp, die_ptr); },
                    gb_full, 15);
 
         flusher.destroy();
     }
+
+    die_part.destroy();
 
     free_vmm(d_p_raw); free_vmm(d_m_raw); free_vmm(d_v_raw); free_vmm(d_g); free_vmm(d_tmp);
     free_vmm(d_p_lo); free_vmm(d_p_md); free_vmm(d_p_sm); free_vmm(d_p_hu); free_vmm(d_p_hc);
