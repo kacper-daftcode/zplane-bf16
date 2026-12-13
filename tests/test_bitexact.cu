@@ -7,6 +7,7 @@
 //   3. End-to-end Zero-Plane 12+4 BF16 GEMV (B=1,2,4,8) vs RAW BF16 GEMV (0 bit diffs)
 //   4. End-to-end dynamic GPU BF16 KV-cache Write + Read (0 bit diffs)
 //   5. End-to-end Zero-Plane 24+8 and 28+4 FP32 FusedAdamW vs RAW FP32 AdamW (10 steps, 0 bit diffs)
+//   6. Fail-closed single-GPU P2P CUDA 700 guardrail on CU_MEM_ALLOCATION_COMP_GENERIC = 1 handles (Note #010)
 //
 // License: MIT (see LICENSE)
 
@@ -107,7 +108,7 @@ int main() {
     ZPLANE_CHECK_CUDA(cudaDeviceSynchronize());
     uint32_t h_err = 0;
     ZPLANE_CHECK_CUDA(cudaMemcpy(&h_err, d_err, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    printf("  [1/5] Exhaustive BF16 12+4 bijection (15,728,640 cases) : errors = %u [%s]\n",
+    printf("  [1/6] Exhaustive BF16 12+4 bijection (15,728,640 cases) : errors = %u [%s]\n",
            h_err, h_err == 0 ? "PASS" : "FAIL");
     if (h_err != 0) return 1;
 
@@ -136,7 +137,7 @@ int main() {
     }
     ZPLANE_CHECK_CUDA(cudaDeviceSynchronize());
     ZPLANE_CHECK_CUDA(cudaMemcpy(&h_err, d_err, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    printf("  [2/5] FP32 24+8 & 28+4 bijection (16M corner+rand cases): errors = %u [%s]\n",
+    printf("  [2/6] FP32 24+8 & 28+4 bijection (16M corner+rand cases): errors = %u [%s]\n",
            h_err, h_err == 0 ? "PASS" : "FAIL");
     cudaFree(d_fp32);
     if (h_err != 0) return 1;
@@ -186,7 +187,7 @@ int main() {
             ZPLANE_CHECK_CUDA(cudaMemcpy(y1.data(), d_Y1, B * M * 4, cudaMemcpyDeviceToHost));
             for (size_t i = 0; i < y0.size(); ++i) if (y0[i] != y1[i]) total_diffs++;
         }
-        printf("  [3/5] End-to-end BF16 GEMV (B=1,2,4,8, COMP_GENERIC=1)  : diffs  = %zu [%s]\n",
+        printf("  [3/6] End-to-end BF16 GEMV (B=1,2,4,8, COMP_GENERIC=1)  : diffs  = %zu [%s]\n",
                total_diffs, total_diffs == 0 ? "PASS" : "FAIL");
         free_vmm(d_W); free_vmm(d_lo); free_vmm(d_md); free_vmm(d_hc);
         cudaFree(d_X); cudaFree(d_Y0); cudaFree(d_Y1);
@@ -223,7 +224,7 @@ int main() {
         kv_read_zplane_hash_kernel<<<256, 256>>>(d_lo.as<uint32_t>(), d_md.as<uint32_t>(), d_hc.as<uint32_t>(), N16 / 32, cal.bias_sh(), cal.mode, cal.base32(), d_hash);
         ZPLANE_CHECK_CUDA(cudaMemcpy(h1, d_hash, 256 * 8, cudaMemcpyDeviceToHost));
         bool exact = (memcmp(h0, h1, 256 * 8) == 0);
-        printf("  [4/5] Dynamic GPU BF16 KV-Cache Write + Read (16 MiB)   : %s\n", exact ? "BIT-EXACT [PASS]" : "FAIL");
+        printf("  [4/6] Dynamic GPU BF16 KV-Cache Write + Read (16 MiB)   : %s\n", exact ? "BIT-EXACT [PASS]" : "FAIL");
         cudaFree(d_hash);
         free_vmm(d_src); free_vmm(d_raw); free_vmm(d_lo); free_vmm(d_md); free_vmm(d_hc);
         if (!exact) return 1;
@@ -287,7 +288,7 @@ int main() {
         unpack_fp32_24_8_kernel<<<256, 256>>>(d_vl.as<uint32_t>(), d_vm.as<uint32_t>(), d_vh.as<uint32_t>(), d_tmp.as<uint32_t>(), N / 16, cal_v.bias_sh(), cal_v.mode32());
         ZPLANE_CHECK_CUDA(cudaDeviceSynchronize()); chk(d_v);
 
-        printf("  [5/5] 10-step FP32 FusedAdamW ZP-PMV vs RAW (3M floats) : diffs  = %zu [%s]\n",
+        printf("  [5/6] 10-step FP32 FusedAdamW ZP-PMV vs RAW (3M floats) : diffs  = %zu [%s]\n",
                diffs, diffs == 0 ? "PASS" : "FAIL");
         free_vmm(d_p); free_vmm(d_m); free_vmm(d_v); free_vmm(d_g); free_vmm(d_tmp);
         free_vmm(d_pl); free_vmm(d_pm); free_vmm(d_ps); free_vmm(d_ph);
@@ -296,7 +297,92 @@ int main() {
         if (diffs != 0) return 1;
     }
 
+    // 6. Fail-closed single-GPU P2P CUDA 700 guardrail (Note #010)
+    {
+        VmmBuffer d_comp = alloc_vmm(2ULL * 1024 * 1024, true, true);
+        VmmBuffer d_raw  = alloc_vmm(2ULL * 1024 * 1024, false, true);
+        bool ok = true;
+        char err_buf[512] = {};
+
+        // 6a. Live handle compression introspection
+        if (!is_handle_compressed(d_comp.handle) || is_handle_compressed(d_raw.handle)) {
+            fprintf(stderr, "[6/6] FAIL: is_handle_compressed returned wrong status\n");
+            ok = false;
+        }
+
+        // 6b. Remote peer cuMemSetAccess on COMP_GENERIC=1 must be refused before driver call
+        CUmemAccessDesc peer_descs[2] = {};
+        peer_descs[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        peer_descs[0].location.id   = dev;
+        peer_descs[0].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        peer_descs[1].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        peer_descs[1].location.id   = dev + 1;
+        peer_descs[1].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+
+        CUresult rc_peer = set_vmm_access(d_comp, peer_descs, 2, /*fail_closed=*/false, err_buf, sizeof(err_buf));
+        if (rc_peer != CUDA_ERROR_NOT_PERMITTED ||
+            strstr(err_buf, "CUDA_ERROR_ILLEGAL_ADDRESS (700)") == nullptr ||
+            strstr(err_buf, "Note #010") == nullptr) {
+            fprintf(stderr, "[6/6] FAIL: set_vmm_access did not refuse remote peer (rc=%d, msg=%s)\n",
+                    static_cast<int>(rc_peer), err_buf);
+            ok = false;
+        }
+
+        // 6c. set_vmm_peer_access rejects remote peer and permits owner-only access
+        int peers_remote[2] = {dev, dev + 1};
+        err_buf[0] = '\0';
+        CUresult rc_remote = set_vmm_peer_access(d_comp, peers_remote, 2, /*fail_closed=*/false, err_buf, sizeof(err_buf));
+        if (rc_remote != CUDA_ERROR_NOT_PERMITTED ||
+            strstr(err_buf, "CUDA_ERROR_ILLEGAL_ADDRESS (700)") == nullptr) {
+            fprintf(stderr, "[6/6] FAIL: set_vmm_peer_access did not refuse remote peer (rc=%d)\n",
+                    static_cast<int>(rc_remote));
+            ok = false;
+        }
+        int peers_local[1] = {dev};
+        CUresult rc_local = set_vmm_peer_access(d_comp, peers_local, 1, /*fail_closed=*/false, err_buf, sizeof(err_buf));
+        if (rc_local != CUDA_SUCCESS) {
+            fprintf(stderr, "[6/6] FAIL: set_vmm_peer_access rejected owner-only access (rc=%d)\n",
+                    static_cast<int>(rc_local));
+            ok = false;
+        }
+
+        // 6d. Forged metadata on a live COMP_GENERIC=1 handle is STILL caught via driver handle query
+        VmmBuffer forged = d_comp;
+        forged.granted_comp = CU_MEM_ALLOCATION_COMP_NONE;
+        forged.requested_comp = CU_MEM_ALLOCATION_COMP_NONE;
+        err_buf[0] = '\0';
+        CUresult rc_forged = set_vmm_peer_access(forged, peers_remote, 2, /*fail_closed=*/false, err_buf, sizeof(err_buf));
+        if (rc_forged != CUDA_ERROR_NOT_PERMITTED) {
+            fprintf(stderr, "[6/6] FAIL: live handle query did not catch forged metadata (rc=%d)\n",
+                    static_cast<int>(rc_forged));
+            ok = false;
+        }
+
+        // 6e. check_not_compressed_for_p2p rejects COMP_GENERIC=1 and allows COMP_NONE
+        err_buf[0] = '\0';
+        CUresult rc_chk_comp = check_not_compressed_for_p2p(d_comp, "unit_test_p2p", /*fail_closed=*/false, err_buf, sizeof(err_buf));
+        CUresult rc_chk_raw  = check_not_compressed_for_p2p(d_raw,  "unit_test_p2p", /*fail_closed=*/false, err_buf, sizeof(err_buf));
+        if (rc_chk_comp != CUDA_ERROR_NOT_PERMITTED || rc_chk_raw != CUDA_SUCCESS) {
+            fprintf(stderr, "[6/6] FAIL: check_not_compressed_for_p2p mismatch (comp=%d raw=%d)\n",
+                    static_cast<int>(rc_chk_comp), static_cast<int>(rc_chk_raw));
+            ok = false;
+        }
+
+        // 6f. Descriptor validator permits remote peer on uncompressed (compressed=false)
+        CUresult rc_val_uncomp = validate_vmm_access_descs(dev, false, peer_descs, 2, err_buf, sizeof(err_buf));
+        if (rc_val_uncomp != CUDA_SUCCESS) {
+            fprintf(stderr, "[6/6] FAIL: validate_vmm_access_descs rejected uncompressed P2P (rc=%d)\n",
+                    static_cast<int>(rc_val_uncomp));
+            ok = false;
+        }
+
+        free_vmm(d_comp);
+        free_vmm(d_raw);
+        printf("  [6/6] Fail-closed P2P CUDA 700 guard (Note #010)        : %s\n", ok ? "GUARDED [PASS]" : "FAIL");
+        if (!ok) return 1;
+    }
+
     cudaFree(d_err);
-    printf("\nALL 5/5 BIT-EXACT VERIFICATION SUITES PASSED (0 bit differences)!\n");
+    printf("\nALL 6/6 BIT-EXACT & P2P GUARD VERIFICATION SUITES PASSED (0 bit differences)!\n");
     return 0;
 }

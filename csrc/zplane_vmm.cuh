@@ -1,13 +1,22 @@
 // zplane_vmm.cuh — CUDA Driver API VMM Allocator for Blackwell L2-ROP Hardware Compression
-// (CU_MEM_ALLOCATION_COMP_GENERIC = 1) with fail-closed grant verification & GPU-SM L2-ROP writer.
+// (CU_MEM_ALLOCATION_COMP_GENERIC = 1) with fail-closed grant verification, fail-closed
+// single-GPU P2P guardrail (CUDA 700 trap), & GPU-SM L2-ROP writer.
 //
 // Silicon laws (verified on SM120 RTX PRO 6000 GDDR7 and B300 sm_103a HBM3e):
 //   1. Compression is requested via cuMemCreate with CU_MEM_ALLOCATION_COMP_GENERIC (0x1)
 //      in 2 MiB VMM granularity and verified via cuMemGetAllocationPropertiesFromHandle.
 //   2. Physical VRAM footprint is unchanged (100% allocated); savings are pure DRAM/L2 bandwidth.
-//   3. CRITICAL: Populating a COMP_GENERIC=1 buffer via host DMA (cudaMemcpyHtoD) bypasses
-//      the L2-ROP compression engine and leaves comptags uncompressed (1.000x). Always write
-//      through a GPU SM kernel using coalesced 128B+ stores (st.global.v4.b32 = 512 B/warp).
+//   3. CRITICAL (SM120 HtoD vs B300 HtoD, Notes #006/#014): On SM120, populating a COMP_GENERIC=1
+//      buffer via host DMA (cudaMemcpyHtoD) bypasses L2-ROP (1.08x), whereas B300 HtoD compresses
+//      natively (2.20x). For cross-architecture safety, always populate via a GPU SM kernel
+//      (zplane::write_via_sm / zplane::upload_via_sm) using coalesced 128B+ stores
+//      (st.global.v4.b32 = 512 B/warp) or TMA S2G.
+//   4. CRITICAL P0 GUARDRAIL (Single-GPU-only P2P trap, Note #010): NEVER expose a
+//      CU_MEM_ALLOCATION_COMP_GENERIC = 1 VMM handle to remote PCIe P2P peers via cuMemSetAccess
+//      (or IPC/NCCL). On SM120, cuMemSetAccess with a remote peer silently returns CUDA_SUCCESS (0),
+//      and the first remote peer load hard-faults with CUDA_ERROR_ILLEGAL_ADDRESS (700), poisoning
+//      the peer CUDA context. All cuMemSetAccess calls in this header are routed through the
+//      fail-closed guard (validate_vmm_access_descs / set_vmm_access / set_vmm_peer_access).
 //
 // License: MIT (see LICENSE)
 
@@ -18,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace zplane {
 
@@ -91,6 +101,7 @@ struct VmmBuffer {
     size_t requested_bytes = 0;
     size_t aligned_bytes = 0;
     int device_id = 0;
+    int requested_comp = 0;
     int granted_comp = 0;
 
     void* data() const { return reinterpret_cast<void*>(ptr); }
@@ -110,9 +121,173 @@ inline void ensure_driver_init() {
     }
 }
 
-// Allocate VMM memory on the active CUDA device with optional hardware compression.
-// If fail_closed == true and compress == true, aborts with a clear diagnostic if the
-// GPU/driver does not grant CU_MEM_ALLOCATION_COMP_GENERIC.
+// Query live CUDA Driver handle properties to determine whether `handle` has
+// CU_MEM_ALLOCATION_COMP_GENERIC = 1. Fails closed (returns true) if `handle`
+// is non-zero and cannot be queried cleanly.
+inline bool is_handle_compressed(CUmemGenericAllocationHandle handle) {
+    if (handle == 0) return false;
+    CUmemAllocationProp prop = {};
+    CUresult rc = cuMemGetAllocationPropertiesFromHandle(&prop, handle);
+    if (rc != CUDA_SUCCESS) return true; // fail-closed on unverifiable handle
+    return prop.allocFlags.compressionType == CU_MEM_ALLOCATION_COMP_GENERIC;
+}
+
+// Fail-closed validator preventing remote peer P2P cuMemSetAccess exposure of
+// CU_MEM_ALLOCATION_COMP_GENERIC = 1 allocations (Note #010: PCIe BAR1 peer traffic
+// bypasses the owner GPU's local L2-ROP comptag decompression path; cuMemSetAccess
+// silently returns CUDA_SUCCESS (0) and the first remote peer load hard-faults with
+// CUDA_ERROR_ILLEGAL_ADDRESS (700), poisoning the peer CUDA context).
+inline CUresult validate_vmm_access_descs(int owner_device,
+                                          bool compressed,
+                                          const CUmemAccessDesc* descs,
+                                          size_t count,
+                                          char* err_buf = nullptr,
+                                          size_t err_buf_len = 0) {
+    if (count > 0 && descs == nullptr) {
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len,
+                     "[zplane] FAIL-CLOSED P2P GUARD: null CUmemAccessDesc array with count=%zu.",
+                     count);
+        }
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (!compressed) return CUDA_SUCCESS;
+
+    for (size_t i = 0; i < count; ++i) {
+        if (descs[i].flags == CU_MEM_ACCESS_FLAGS_PROT_NONE) continue;
+        const bool is_owner_device =
+            (descs[i].location.type == CU_MEM_LOCATION_TYPE_DEVICE) &&
+            (descs[i].location.id == owner_device);
+        if (!is_owner_device) {
+            char msg[512];
+            snprintf(
+                msg, sizeof(msg),
+                "[zplane] FAIL-CLOSED P2P GUARD: REFUSING cuMemSetAccess peer exposure "
+                "(location.type=%d, location.id=%d != owner device=%d) on "
+                "CU_MEM_ALLOCATION_COMP_GENERIC=1 allocation. Per Note #010, PCIe P2P over "
+                "COMP_GENERIC=1 silently passes cuMemSetAccess(CUDA_SUCCESS=0) and then "
+                "hard-faults CUDA_ERROR_ILLEGAL_ADDRESS (700) on first remote peer load, "
+                "poisoning the peer CUDA context. Keep COMP_GENERIC=1 buffers strictly "
+                "single-GPU local or allocate CU_MEM_ALLOCATION_COMP_NONE (0) for P2P/IPC/NCCL.",
+                static_cast<int>(descs[i].location.type), descs[i].location.id, owner_device);
+            if (err_buf && err_buf_len > 0) {
+                snprintf(err_buf, err_buf_len, "%s", msg);
+            } else {
+                fprintf(stderr, "%s\n", msg);
+            }
+            return CUDA_ERROR_NOT_PERMITTED;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+// Guarded wrapper around cuMemSetAccess: checks both VmmBuffer metadata and live driver
+// handle properties via cuMemGetAllocationPropertiesFromHandle before allowing access.
+// When fail_closed == true, aborts on any peer P2P violation; when false, returns
+// CUDA_ERROR_NOT_PERMITTED without invoking cuMemSetAccess.
+inline CUresult set_vmm_access(const VmmBuffer& buf,
+                               const CUmemAccessDesc* descs,
+                               size_t count,
+                               bool fail_closed = true,
+                               char* err_buf = nullptr,
+                               size_t err_buf_len = 0) {
+    const bool compressed =
+        buf.is_compressed() ||
+        (buf.requested_comp == CU_MEM_ALLOCATION_COMP_GENERIC) ||
+        (buf.handle != 0 && is_handle_compressed(buf.handle));
+
+    char local_err[512] = {};
+    CUresult guard_rc = validate_vmm_access_descs(
+        buf.device_id, compressed, descs, count, local_err, sizeof(local_err));
+    if (guard_rc != CUDA_SUCCESS) {
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "%s", local_err);
+        }
+        if (fail_closed || !err_buf) {
+            fprintf(stderr, "%s\n", local_err);
+        }
+        if (fail_closed) exit(1);
+        return guard_rc;
+    }
+
+    CUresult rc = cuMemSetAccess(buf.ptr, buf.aligned_bytes, descs, count);
+    if (rc != CUDA_SUCCESS && fail_closed) {
+        ZPLANE_CHECK_CU(rc);
+    }
+    return rc;
+}
+
+// Configure peer GPU access on a VmmBuffer. Refuses any remote peer (device != buf.device_id)
+// on CU_MEM_ALLOCATION_COMP_GENERIC = 1 handles before calling cuMemSetAccess (Note #010).
+// Passing only buf.device_id (or num_peers == 0) grants local-only access cleanly.
+inline CUresult set_vmm_peer_access(const VmmBuffer& buf,
+                                    const int* peer_devices,
+                                    size_t num_peers,
+                                    bool fail_closed = true,
+                                    char* err_buf = nullptr,
+                                    size_t err_buf_len = 0) {
+    std::vector<CUmemAccessDesc> descs;
+    descs.reserve(1 + num_peers);
+
+    CUmemAccessDesc owner = {};
+    owner.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    owner.location.id = buf.device_id;
+    owner.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    descs.push_back(owner);
+
+    for (size_t i = 0; i < num_peers; ++i) {
+        int pd = peer_devices[i];
+        if (pd == buf.device_id) continue;
+        bool dup = false;
+        for (size_t j = 1; j < descs.size(); ++j) {
+            if (descs[j].location.id == pd) { dup = true; break; }
+        }
+        if (dup) continue;
+        CUmemAccessDesc peer = {};
+        peer.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        peer.location.id = pd;
+        peer.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        descs.push_back(peer);
+    }
+
+    return set_vmm_access(buf, descs.data(), descs.size(), fail_closed, err_buf, err_buf_len);
+}
+
+// Fail-closed helper to refuse passing a COMP_GENERIC=1 VmmBuffer into any multi-GPU
+// P2P, IPC, or NCCL path (Note #010: CUDA_ERROR_ILLEGAL_ADDRESS 700 silent trap).
+inline CUresult check_not_compressed_for_p2p(const VmmBuffer& buf,
+                                             const char* context = "P2P",
+                                             bool fail_closed = true,
+                                             char* err_buf = nullptr,
+                                             size_t err_buf_len = 0) {
+    const bool compressed =
+        buf.is_compressed() ||
+        (buf.requested_comp == CU_MEM_ALLOCATION_COMP_GENERIC) ||
+        (buf.handle != 0 && is_handle_compressed(buf.handle));
+    if (!compressed) return CUDA_SUCCESS;
+
+    char msg[512];
+    snprintf(
+        msg, sizeof(msg),
+        "[zplane] FAIL-CLOSED P2P GUARD: REFUSING %s on COMP_GENERIC=1 VMM buffer "
+        "(owner dev=%d, ptr=0x%llx). Per Note #010, PCIe P2P over COMP_GENERIC=1 silently "
+        "passes cuMemSetAccess(CUDA_SUCCESS=0) then hard-faults CUDA_ERROR_ILLEGAL_ADDRESS "
+        "(700) on first remote peer load, poisoning the peer CUDA context. Keep COMP_GENERIC=1 "
+        "single-GPU only.",
+        context ? context : "P2P", buf.device_id, static_cast<unsigned long long>(buf.ptr));
+    if (err_buf && err_buf_len > 0) {
+        snprintf(err_buf, err_buf_len, "%s", msg);
+    }
+    if (fail_closed || !err_buf) {
+        fprintf(stderr, "%s\n", msg);
+    }
+    if (fail_closed) exit(1);
+    return CUDA_ERROR_NOT_PERMITTED;
+}
+
+// Allocate device-private VMM memory on the active CUDA device with optional hardware
+// compression. If fail_closed == true and compress == true, aborts with a clear diagnostic
+// if the GPU/driver does not grant CU_MEM_ALLOCATION_COMP_GENERIC.
 inline VmmBuffer alloc_vmm(size_t bytes, bool compress, bool fail_closed = true) {
     ensure_driver_init();
     int dev = 0;
@@ -124,10 +299,12 @@ inline VmmBuffer alloc_vmm(size_t bytes, bool compress, bool fail_closed = true)
 
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE; // device-private: never export IPC/P2P
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id = dev;
     prop.allocFlags.compressionType =
         compress ? CU_MEM_ALLOCATION_COMP_GENERIC : CU_MEM_ALLOCATION_COMP_NONE;
+    buf.requested_comp = static_cast<int>(prop.allocFlags.compressionType);
 
     size_t gran = 0;
     ZPLANE_CHECK_CU(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
@@ -156,7 +333,7 @@ inline VmmBuffer alloc_vmm(size_t bytes, bool compress, bool fail_closed = true)
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = dev;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    ZPLANE_CHECK_CU(cuMemSetAccess(buf.ptr, buf.aligned_bytes, &access, 1));
+    set_vmm_access(buf, &access, 1, /*fail_closed=*/true);
     return buf;
 }
 
@@ -168,6 +345,7 @@ inline void free_vmm(VmmBuffer& buf) {
         buf.ptr = 0;
         buf.handle = 0;
         buf.aligned_bytes = 0;
+        buf.requested_comp = 0;
         buf.granted_comp = 0;
     }
 }

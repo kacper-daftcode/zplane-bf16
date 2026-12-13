@@ -9,6 +9,11 @@
 //   mid4   = ((u16 >> 12) & 0x8) | ((mag_sh >> 8) & 0x7)    (uncompressed, packed 2/byte)
 //   hi4    = ((mag_sh >> 11) & 0xF) ^ mode                  (COMP_GENERIC=1, packed 2/byte -> ~95-98% all-zero 128B lines!)
 //
+// Cache-policy note (Notes #014/#021): 128-bit (.v4.b32) and 64-bit (.v2.b32) loads use
+// ld.global.ca.L2::256B because ptxas 13.2/13.3 silently drops .ENL2 on L1::evict_first.{v4,v2}
+// (emitting LDG.E.EF.{128,64} -> 1-way L2 eviction and throwing away SM120's 2.5x compressed-L2
+// 128-160 MiB window up to 2.04x), while 256-bit .v8.b32 loads retain LDG.E.EF.ENL2.LTC256B.256.
+//
 // License: MIT (see LICENSE)
 
 #include "zplane_vmm.cuh"
@@ -234,11 +239,13 @@ void gemv_zplane_bf16_f32_kernel(const uint32_t* __restrict__ W_lo8,
                 int kk = step * 256 + lane * 8;
                 int kg = (k0 >> 1) + kk;
                 uint32_t l0, l1, l2, l3, m0, m1, h0, h1;
-                asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+                // Use .ca.L2::256B on .v4/.v2: ptxas 13.2/13.3 drops .ENL2 on L1::evict_first.{v4,v2}
+                // (LDG.E.EF.{128,64}), causing 1-way L2 eviction and losing SM120's 2.5x compressed-L2 window.
+                asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                              : "=r"(l0), "=r"(l1), "=r"(l2), "=r"(l3) : "l"(wlo + (kg >> 1)));
-                asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+                asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                              : "=r"(m0), "=r"(m1) : "l"(wmid + (kg >> 2)));
-                asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+                asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                              : "=r"(h0), "=r"(h1) : "l"(whi + (kg >> 2)));
                 uint32_t w[8];
                 if (__all_sync(0xffffffff, (h0 | h1) == 0u)) {
@@ -378,9 +385,10 @@ __global__ void kv_read_zplane_hash_kernel(const uint32_t* __restrict__ wlo,
         asm volatile("ld.global.L1::evict_first.L2::256B.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
                      : "=r"(l[0]),"=r"(l[1]),"=r"(l[2]),"=r"(l[3]),"=r"(l[4]),"=r"(l[5]),"=r"(l[6]),"=r"(l[7])
                      : "l"(wlo + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        // .v4 loads use .ca.L2::256B to avoid ptxas dropping .ENL2 (Notes #014/#021); .v8 above keeps .ENL2.
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(m[0]),"=r"(m[1]),"=r"(m[2]),"=r"(m[3]) : "l"(wmid + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(hi[0]),"=r"(hi[1]),"=r"(hi[2]),"=r"(hi[3]) : "l"(whi + g * 4));
         bool allz = __all_sync(0xffffffff, (hi[0] | hi[1] | hi[2] | hi[3]) == 0u);
         uint32_t r[16];

@@ -21,6 +21,11 @@
 // Every coalesced store to COMP_GENERIC=1 writes >= 256-512 B/warp directly via GPU SM L2-ROP,
 // maintaining hardware compression dynamically across every optimizer step with 0 bit diffs vs FP32 AdamW!
 //
+// Cache-policy note (Notes #014/#021): all 128-bit (.v4) and 64-bit (.v2) loads use
+// ld.global.ca.L2::256B rather than ld.global.L1::evict_first.L2::256B because ptxas 13.2/13.3
+// silently drops .ENL2 on .v4/.v2 with L1::evict_first (emitting LDG.E.EF.{128,64}, which
+// confines L2 fills to a 1/16-way .EF partition and defeats L2 retention / read-modify-write reuse).
+//
 // License: MIT (see LICENSE)
 
 #include "zplane_vmm.cuh"
@@ -246,10 +251,10 @@ __global__ void unpack_fp32_24_8_kernel(const uint32_t* __restrict__ lo16,
     size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t g = tid; g < n_groups16; g += st) {
         uint32_t l[8], m[4], h[4];
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[0]),"=r"(l[1]),"=r"(l[2]),"=r"(l[3]) : "l"(lo16 + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[4]),"=r"(l[5]),"=r"(l[6]),"=r"(l[7]) : "l"(lo16 + g * 8 + 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(m[0]),"=r"(m[1]),"=r"(m[2]),"=r"(m[3]) : "l"(mid8 + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(h[0]),"=r"(h[1]),"=r"(h[2]),"=r"(h[3]) : "l"(hi8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[0]),"=r"(l[1]),"=r"(l[2]),"=r"(l[3]) : "l"(lo16 + g * 8));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[4]),"=r"(l[5]),"=r"(l[6]),"=r"(l[7]) : "l"(lo16 + g * 8 + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(m[0]),"=r"(m[1]),"=r"(m[2]),"=r"(m[3]) : "l"(mid8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(h[0]),"=r"(h[1]),"=r"(h[2]),"=r"(h[3]) : "l"(hi8 + g * 4));
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             uint32_t u[4];
@@ -270,11 +275,11 @@ __global__ void unpack_fp32_28_4_kernel(const uint32_t* __restrict__ lo16,
     size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t g = tid; g < n_groups16; g += st) {
         uint32_t l[8], m[4], sm[2], h[2];
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[0]),"=r"(l[1]),"=r"(l[2]),"=r"(l[3]) : "l"(lo16 + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[4]),"=r"(l[5]),"=r"(l[6]),"=r"(l[7]) : "l"(lo16 + g * 8 + 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(m[0]),"=r"(m[1]),"=r"(m[2]),"=r"(m[3]) : "l"(mid8 + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(sm[0]),"=r"(sm[1]) : "l"(smid4 + g * 2));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(h[0]), "=r"(h[1])  : "l"(hi4 + g * 2));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[0]),"=r"(l[1]),"=r"(l[2]),"=r"(l[3]) : "l"(lo16 + g * 8));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(l[4]),"=r"(l[5]),"=r"(l[6]),"=r"(l[7]) : "l"(lo16 + g * 8 + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(m[0]),"=r"(m[1]),"=r"(m[2]),"=r"(m[3]) : "l"(mid8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(sm[0]),"=r"(sm[1]) : "l"(smid4 + g * 2));
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(h[0]), "=r"(h[1])  : "l"(hi4 + g * 2));
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
             uint32_t u[8];
@@ -310,7 +315,7 @@ __device__ __forceinline__ void adamw_step_scalar(float& p, float& m, float& v, 
 
 // ============================================================================
 // 1. Standard FP32 FusedAdamW (BF16 grad, FP32 p/m/v) — 26 B/elem logical R+W
-//    Uses identical hoisted L1::evict_first.L2::256B.v4 loads + coalesced v4 stores
+//    Uses identical hoisted ld.global.ca.L2::256B.v4 loads + coalesced v4 stores
 //    as Zero-Plane kernels so comparison isolates 100% pure hardware compression gain!
 // ============================================================================
 __global__ void fused_adamw_raw_kernel(float* __restrict__ P,
@@ -323,19 +328,19 @@ __global__ void fused_adamw_raw_kernel(float* __restrict__ P,
     size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t g = tid; g < n_groups16; g += st) {
         uint32_t gw[8];
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(gw[0]),"=r"(gw[1]),"=r"(gw[2]),"=r"(gw[3]) : "l"(G + g * 16));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(gw[4]),"=r"(gw[5]),"=r"(gw[6]),"=r"(gw[7]) : "l"(G + g * 16 + 8));
 
         float4 pv[4], mv[4], vv[4];
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
                          : "=f"(pv[q].x),"=f"(pv[q].y),"=f"(pv[q].z),"=f"(pv[q].w) : "l"(P + g * 16 + q * 4));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
                          : "=f"(mv[q].x),"=f"(mv[q].y),"=f"(mv[q].z),"=f"(mv[q].w) : "l"(M + g * 16 + q * 4));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
                          : "=f"(vv[q].x),"=f"(vv[q].y),"=f"(vv[q].z),"=f"(vv[q].w) : "l"(V + g * 16 + q * 4));
         }
 
@@ -381,25 +386,25 @@ __global__ void fused_adamw_zplane_v_kernel(float* __restrict__ P,
     size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t g = tid; g < n_groups16; g += st) {
         uint32_t gw[8];
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(gw[0]),"=r"(gw[1]),"=r"(gw[2]),"=r"(gw[3]) : "l"(G + g * 16));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(gw[4]),"=r"(gw[5]),"=r"(gw[6]),"=r"(gw[7]) : "l"(G + g * 16 + 8));
 
         float4 pv[4], mv[4];
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
                          : "=f"(pv[q].x),"=f"(pv[q].y),"=f"(pv[q].z),"=f"(pv[q].w) : "l"(P + g * 16 + q * 4));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
                          : "=f"(mv[q].x),"=f"(mv[q].y),"=f"(mv[q].z),"=f"(mv[q].w) : "l"(M + g * 16 + q * 4));
         }
 
         uint32_t vl[8], vm[4], vh[4];
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(V_lo16 + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(V_lo16 + g * 8 + 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(V_mid8 + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(V_hi8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(V_lo16 + g * 8));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(V_lo16 + g * 8 + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(V_mid8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(V_hi8 + g * 4));
 
         uint32_t out_vl[8], out_vm[4], out_vh[4];
         #pragma unroll
@@ -456,31 +461,31 @@ __global__ void fused_adamw_zplane_pmv_kernel(
     size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t g = tid; g < n_groups16; g += st) {
         uint32_t gw[8];
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(gw[0]),"=r"(gw[1]),"=r"(gw[2]),"=r"(gw[3]) : "l"(G + g * 16));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(gw[4]),"=r"(gw[5]),"=r"(gw[6]),"=r"(gw[7]) : "l"(G + g * 16 + 8));
 
         uint32_t pl[8], pm[4], ps[2], ph[2];
         uint32_t ml[8], mm[4], ms[2], mh[2];
         uint32_t vl[8], vm[4], vh[4];
 
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pl[0]),"=r"(pl[1]),"=r"(pl[2]),"=r"(pl[3]) : "l"(P_lo16 + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pl[4]),"=r"(pl[5]),"=r"(pl[6]),"=r"(pl[7]) : "l"(P_lo16 + g * 8 + 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pm[0]),"=r"(pm[1]),"=r"(pm[2]),"=r"(pm[3]) : "l"(P_mid8 + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ps[0]),"=r"(ps[1]) : "l"(P_smid4 + g * 2));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ph[0]),"=r"(ph[1]) : "l"(P_hi4 + g * 2));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pl[0]),"=r"(pl[1]),"=r"(pl[2]),"=r"(pl[3]) : "l"(P_lo16 + g * 8));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pl[4]),"=r"(pl[5]),"=r"(pl[6]),"=r"(pl[7]) : "l"(P_lo16 + g * 8 + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(pm[0]),"=r"(pm[1]),"=r"(pm[2]),"=r"(pm[3]) : "l"(P_mid8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ps[0]),"=r"(ps[1]) : "l"(P_smid4 + g * 2));
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ph[0]),"=r"(ph[1]) : "l"(P_hi4 + g * 2));
 
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(ml[0]),"=r"(ml[1]),"=r"(ml[2]),"=r"(ml[3]) : "l"(M_lo16 + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(ml[4]),"=r"(ml[5]),"=r"(ml[6]),"=r"(ml[7]) : "l"(M_lo16 + g * 8 + 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(mm[0]),"=r"(mm[1]),"=r"(mm[2]),"=r"(mm[3]) : "l"(M_mid8 + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ms[0]),"=r"(ms[1]) : "l"(M_smid4 + g * 2));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(mh[0]),"=r"(mh[1]) : "l"(M_hi4 + g * 2));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(ml[0]),"=r"(ml[1]),"=r"(ml[2]),"=r"(ml[3]) : "l"(M_lo16 + g * 8));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(ml[4]),"=r"(ml[5]),"=r"(ml[6]),"=r"(ml[7]) : "l"(M_lo16 + g * 8 + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(mm[0]),"=r"(mm[1]),"=r"(mm[2]),"=r"(mm[3]) : "l"(M_mid8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(ms[0]),"=r"(ms[1]) : "l"(M_smid4 + g * 2));
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"       : "=r"(mh[0]),"=r"(mh[1]) : "l"(M_hi4 + g * 2));
 
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(V_lo16 + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(V_lo16 + g * 8 + 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(V_mid8 + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(V_hi8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(V_lo16 + g * 8));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(V_lo16 + g * 8 + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(V_mid8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(V_hi8 + g * 4));
 
         uint32_t opl[8], opm[4], ops[2], oph[2];
         uint32_t oml[8], omm[4], oms[2], omh[2];
@@ -544,7 +549,7 @@ __global__ void fp32_v_raw_rw_kernel(float* __restrict__ V, size_t n_groups16, f
         float4 vv[4];
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
                          : "=f"(vv[q].x),"=f"(vv[q].y),"=f"(vv[q].z),"=f"(vv[q].w) : "l"(V + g * 16 + q * 4));
         }
         #pragma unroll
@@ -569,10 +574,10 @@ __global__ void fp32_v_zplane_rw_kernel(uint32_t* __restrict__ V_lo16,
     size_t st  = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t g = tid; g < n_groups16; g += st) {
         uint32_t vl[8], vm[4], vh[4];
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(V_lo16 + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(V_lo16 + g * 8 + 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(V_mid8 + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(V_hi8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[0]),"=r"(vl[1]),"=r"(vl[2]),"=r"(vl[3]) : "l"(V_lo16 + g * 8));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vl[4]),"=r"(vl[5]),"=r"(vl[6]),"=r"(vl[7]) : "l"(V_lo16 + g * 8 + 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vm[0]),"=r"(vm[1]),"=r"(vm[2]),"=r"(vm[3]) : "l"(V_mid8 + g * 4));
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(vh[0]),"=r"(vh[1]),"=r"(vh[2]),"=r"(vh[3]) : "l"(V_hi8 + g * 4));
 
         uint32_t ovl[8], ovm[4], ovh[4];
         #pragma unroll

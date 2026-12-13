@@ -63,9 +63,28 @@ Blackwell L2-ROP Hardware Compression Tiers (CU_MEM_ALLOCATION_COMP_GENERIC = 1)
 
 ### Critical Implementation Rules (Hardware Traps)
 
-- **GPU-SM L2-ROP Write Requirement:** Populating a `COMP_GENERIC=1` allocation via host DMA (`cudaMemcpyHtoD`) bypasses L2-ROP and yields **`1.000×` (no compression)**. Always populate via a GPU SM kernel (`zplane::write_via_sm` / `zplane::upload_via_sm` in `csrc/zplane_vmm.cuh`) using coalesced `>= 128 B/warp` stores (`st.global.v4.b32`).
+- **Single-GPU-Only P2P Guardrail (Note `#010` — Silent `CUDA 700` Trap):** Never expose a `CU_MEM_ALLOCATION_COMP_GENERIC = 1` VMM handle to remote PCIe P2P peers, NCCL, or cross-GPU IPC. On SM120, `cuMemSetAccess` with a remote peer **silently returns `CUDA_SUCCESS (0)`**, local writes succeed, and the **first remote peer load hard-faults with `CUDA_ERROR_ILLEGAL_ADDRESS (700)`**, poisoning the peer CUDA context (PCIe BAR1 peer traffic bypasses the owner GPU's local L2-ROP comptag decompression path). `csrc/zplane_vmm.cuh` enforces a fail-closed guardrail (`validate_vmm_access_descs`, `set_vmm_access`, `set_vmm_peer_access`, `check_not_compressed_for_p2p`) checking both metadata and live driver handle properties via `cuMemGetAllocationPropertiesFromHandle` before `cuMemSetAccess`.
+- **`ptxas 13.2/13.3` Missing-`.ENL2` Bug on `.v4`/`.v2` Loads (Notes `#014`, `#021`):** `ptxas` lowers 256-bit `ld.global.L1::evict_first.L2::256B.v8.b32` to `LDG.E.EF.ENL2.LTC256B.256` (preserving `.ENL2`), but **silently drops `.ENL2` on 128-bit `.v4` and 64-bit `.v2` loads** (`LDG.E.EF.LTC256B.{128,64}`), confining L2 fills to a 1/16-way `.EF` partition and throwing away SM120's `2.5×` compressed-L2 window (bare `L1::no_allocate.v4` / `LDG.E.NA.128` suffers the identical 1-way `.EF` collapse). All `.v4`/`.v2` loads in `zplane-bf16` use `ld.global.ca.L2::256B` (alternatively attach `createpolicy.fractional.L2::evict_normal` `desc[0x16f]` / `L2::evict_last` `desc[0x14f]`, upgrade to `.v8`, or bind a `cudaAccessPolicyWindow`).
+- **GPU-SM L2-ROP Write Requirement (Notes `#006`, `#014`):** On SM120, populating a `COMP_GENERIC=1` buffer via host DMA (`cudaMemcpyHtoD`) bypasses L2-ROP (`1.08×`, uncompressed), whereas B300 `HtoD` compresses natively (`2.20×`). For cross-architecture portability, always populate via a GPU SM kernel (`zplane::write_via_sm` / `zplane::upload_via_sm` in `csrc/zplane_vmm.cuh`) using coalesced `>= 128 B/warp` stores (`st.global.v4.b32`) or `TMA S2G`.
 - **Fail-Closed Grant Verification:** Always check `cuMemGetAllocationPropertiesFromHandle` after `cuMemCreate` (`zplane::alloc_vmm(..., fail_closed=true)`) to verify `compressionType == CU_MEM_ALLOCATION_COMP_GENERIC`.
-- **VRAM Footprint:** `COMP_GENERIC=1` does **not** shrink allocated VRAM capacity — it trades zero extra VRAM for pure DRAM and L2 bandwidth savings.
+- **VRAM Footprint:** `COMP_GENERIC=1` does **not** shrink allocated VRAM capacity — it trades zero extra VRAM for pure DRAM, L2, and HBM3e power/bandwidth savings.
+
+---
+
+## Verified Blackwell `COMP_GENERIC=1` Silicon Laws (SM120 `GB202` vs. B300 `GB300`)
+
+Bare-metal characterization across **Notes `#010`, `#012`, `#014`, `#016`, `#019`, `#021`, and `#022`** exposes sharp microarchitectural divergences between workstation `GB202` (`SM120`) and datacenter `GB300` (`B300`):
+
+| Hardware Behavior (`CU_MEM_ALLOCATION_COMP_GENERIC = 1`) | SM120 (`GB202`, GDDR7) | B300 (`GB300`, HBM3e) | Engineering Rule |
+|---|---|---|---|
+| **L2 SRAM Storage & Comptag Cache** (`#014`, `#012`) | **Compresses `2:1`/`4:1` lines inside L2 SRAM (`2.5×` cap):** `9.96–10.15 TB/s` to `256 MiB`, `8.06–9.28 TB/s` at `320 MiB`; Tier-0 comptags to `8 GiB` (`-39.7%` ptr-chase lat) | **Decompresses Tier-1/2 into L2 (`1×` at `128 MiB`);** Tier-0 Comptag Cache serves `15.35 TB/s` up to `4–8 GiB` (`-30.2%` lat) & cuts HBM3e rail **`-186.3 W`** (`233.6 → 47.3 W`, `4.94×`↓) | On SM120, `Zero-Plane 12+4` unlocks a **`128–160 MiB` warm-L2 window** (`0.75×W ≤ 120 MiB`) peaking at **`2.04×` (`4,243 GB/s`, `B=1`)** on real `144 MiB` BF16 GEMV & **`1.59×` (`2,964 GB/s`)** on `160 MiB fc.weight` (`0.91×` `<128 MiB`; `1.22–1.33×` `≥176 MiB`). |
+| **`cudaMemcpyHtoD` (pinned host zeros)** (`#014`) | **`1.08×` (`2.11 TB/s` — FAILS!)** CE bypasses L2-ROP | **`2.20×` (`14.54 TB/s` — OK!)** Compresses natively | **INVERTED:** Always use `SM STG.128` (`write_via_sm`) or `TMA S2G` (`cp.async.bulk`) for portable compression on both dies. |
+| **L2 Atomics: `2D UTMAREDG`, `1D UBLKRED`, `SM REDG`** (`#014`, `#022`) | **PRESERVES (`3.87–3.92×` on `+0.0`) & CREATES compression:** `AND 0` on PRNG noise creates Tier-0 (`3.40×` Pass 1 → `3.76×` Pass 2, `7,310 GB/s`, 134.2M words verified) | **UNCONDITIONALLY WIPES comptags (`0.98–1.01×`)** across all three L2-atomic engines (`UTMASTG.2D` stays `2.49×`) | **INVERTED:** Never run `UTMAREDG`/`UBLKRED`/`REDG` onto a `COMP_GENERIC=1` plane on B300 if you expect comptags to survive. |
+| **On-Device `CE D2D` (`c → c`, `512 MiB` byte-verified)** (`#016`) | **`2.51–2.55×` (`4.60–4.68 TB/s`)** into unwritten/fresh or PRNG-dirty dst *(beware SM pre-zero dst hysteresis inflating to `3.85×`!)* | **`1.80×` (`11,651 GB/s`)** regardless of destination history | True hardware `CE D2D` compression on both GPUs; note `CE D2D`/`Memset` evict `100%` of hot L2 (`CE H2D/D2H` evict `0%`). |
+| **Texture `TLD.LZ` (`tex1Dfetch<float4>`) & `UTMAPF`** (`#019`, `#022`) | **`TLD.LZ` `3.80–3.85×`** (`7,390–7,498 GB/s`); **`UTMAPF` `3.99×`** | **`TLD.LZ` `2.42× / 1.64×`** (`15,466 / 10,507 GB/s`); **`UTMAPF` `2.38×`** | Both `cudaCreateTextureObject` (`TLD.LZ`) and `cp.async.bulk.prefetch.tensor` (`UTMAPF`) preserve `100%` of `COMP_GENERIC=1` comptags. |
+| **PCIe P2P (`cuMemSetAccess` peer GPU)** (`#010`) | **`cuMemSetAccess` returns `0` → `CUDA 700` hard-fault** on first remote peer read | Single-GPU local recommended for VMM `COMP_GENERIC=1` | **Fail-closed P2P guardrail** enforced in `csrc/zplane_vmm.cuh` — keep `COMP_GENERIC=1` strictly local to its owner GPU. |
+
+- **Extension to 8-bit FP8 — SM120 `Zero-Plane E5M2 (6+2)` (Note `#010`):** Splitting `E5M2` FP8 into `16 B`-aligned `lo6` (`48 B / 64 elems`, uncompressed) + `hi2` (`16 B / 64 elems` in `COMP_GENERIC=1`, auto-calibrated `bias, mode`) reaches **`2,222 GB/s` (`1.169×` vs RAW `1,900 GB/s`, `1.203×` vs NOCMP, `0 / 524,288` bit diffs, `-2.8%` unpack ALU tax)** on SM120 `256 MiB` cold-L2 LLM weights & KV-cache distributions.
 
 ---
 
@@ -96,7 +115,7 @@ Blackwell L2-ROP Hardware Compression Tiers (CU_MEM_ALLOCATION_COMP_GENERIC = 1)
 
 ### 2. SM120 & B300 — FP32 `FusedAdamW` (`134M` params, `512 MiB`/state, `3.49 GB`/step, Cold-L2 Paired AB/BA)
 
-Both `RAW` and `ZP` kernels use identical hoisted `ld.global.L1::evict_first.L2::256B.v4` loads and coalesced `st.global.v4` stores, with `ZP-NOCMP` controls verifying that speedups come strictly from hardware compression:
+Both `RAW` and `ZP` kernels use identical hoisted `ld.global.ca.L2::256B.v4` loads (avoiding `ptxas 13.2/13.3`'s missing-`.ENL2` bug on `.v4`/`.v2` `L1::evict_first`) and coalesced `st.global.v4` stores, with `ZP-NOCMP` controls verifying that speedups come strictly from hardware compression:
 
 | Architecture | Kernel Variant | `RAW` | `ZP-NOCMP` *(control)* | **`ZP-COMP` (`COMP_GENERIC=1`)** | vs `RAW` | vs `NOCMP` | AB/BA Wins | Bit Diffs (`5` steps) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -141,11 +160,11 @@ python3 bench/bench_sm120.py --arch sm_120 --weights /path/to/lm_head.bf16 --M 6
 ```text
 zplane-bf16/
 ├── csrc/
-│   ├── zplane_vmm.cuh          # CUDA Driver API COMP_GENERIC=1 VMM allocator + fail-closed verify + GPU-SM writer
+│   ├── zplane_vmm.cuh          # CUDA Driver API COMP_GENERIC=1 VMM allocator + fail-closed grant & P2P CUDA 700 guard + GPU-SM writer
 │   ├── zplane_bf16_gemv.cu     # Zero-Plane 12+4 auto-bias calibrator, BF16 GEMV (B=1..8), dynamic GPU KV-cache
 │   └── zplane_fp32_adamw.cu    # Zero-Plane 24+8 (v) & 28+4 (p, m) bit-exact FP32 FusedAdamW optimizer
 ├── tests/
-│   └── test_bitexact.cu        # Exhaustive 31.7M+ bijection & end-to-end kernel bit-exactness test suite
+│   └── test_bitexact.cu        # Exhaustive 31.7M+ bijection, end-to-end bit-exactness & P2P CUDA 700 guard test suite
 ├── bench/
 │   └── bench_sm120.py          # Python CLI benchmark wrapper with Markdown/JSON reporting
 ├── Makefile
