@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -104,6 +105,11 @@ def main() -> int:
         gemv_cmd += ["--weights", args.weights, "--M", str(args.M), "--K", str(args.K)]
     gemv_out = run_cmd(gemv_cmd)
     print(gemv_out)
+
+    # RD8 Front R C7: >= 100 ms thermal/governor cooldown between heavy benchmark sections so
+    # steady-state metrology never lands inside Blackwell's 10 ms post-TDP recovery dead-zone
+    # (tau_rec ~= 25 ms SM120 / 38 ms B300).
+    time.sleep(0.12)
 
     adamw_cmd = [str(BUILD_DIR / "zplane_fp32_adamw"), "--mb", str(args.adamw_mb)]
     adamw_out = run_cmd(adamw_cmd)
